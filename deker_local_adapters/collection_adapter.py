@@ -39,7 +39,7 @@ from deker.errors import (
 from deker.locks import CollectionLock
 from deker.tools import check_memory
 from deker.tools.decorators import check_ctx_state
-from deker.tools.path import check_storage_directory
+from deker.tools.path import check_storage_directory, raise_not_found
 from deker_tools.cancel import check, mark_started
 from deker_tools.typings import Sentinel, SentinelType, is_sentinel
 
@@ -117,6 +117,26 @@ def _empty_trash_in_background(trash: Path, logger: logging.Logger) -> None:
         logger.error(e)
 
 
+def trash_directory_of(ctx: CTX) -> Path:
+    """Get the trash of the storage of a client, next to its collections directory.
+
+    The only code of the path of the trash, for the adapters of the collections and of the arrays.
+
+    :param ctx: context of the client
+    :returns: the trash directory
+    """
+    return Path(ctx.uri.path) / ctx.config.trash_directory
+
+
+def _trash_entry(trash: Path) -> Path:
+    """Name a new entry of the trash: flat and random, nothing of the path of what goes there.
+
+    :param trash: the trash directory of the storage
+    :returns: the path of the entry
+    """
+    return trash / uuid.uuid4().hex
+
+
 def move_to_trash(path: Path, trash: Path, collections: Path) -> None:
     """Move a file, a symlink or a directory to the trash of the storage in one rename, under a flat random name.
 
@@ -128,10 +148,30 @@ def move_to_trash(path: Path, trash: Path, collections: Path) -> None:
     :param collections: the collections directory of the storage
     """
     try:
-        os.rename(path, trash / uuid.uuid4().hex)
+        os.rename(path, _trash_entry(trash))
     except FileNotFoundError:
         check_storage_directory(trash)
         check_storage_directory(collections)
+
+
+def link_to_trash(path: Path, trash: Path, collections: Path) -> None:
+    """Give a file a second name in the trash of the storage, a hard link under a flat random name; the file stays.
+
+    The only code of the link to the trash: the full clearing of an Array links its old file there before it puts the
+    new file at its path, so the path never misses a file, the readers of the old file read it to its end, and the
+    emptying of the trash frees its space. Unlike the move, a file that is gone is an error: the array was deleted.
+
+    :param path: the file
+    :param trash: the trash directory of the storage
+    :param collections: the collections directory of the storage
+    :raises DekerInstanceNotExistsError: if the file does not exist
+    :raises DekerCriticalError: if the trash or the collections directory of the storage does not exist
+    """
+    try:
+        os.link(path, _trash_entry(trash))
+    except FileNotFoundError:
+        check_storage_directory(trash)
+        raise_not_found(path, collections)
 
 
 def check_walk_error(collections: Path, error: OSError) -> None:  # noqa: ARG001  # the signature of os.walk onerror
@@ -373,7 +413,7 @@ class LocalCollectionAdapter(BaseCollectionAdapter[Path]):
     @property
     def trash_resource(self) -> Path:
         """Return a path to the trash of the storage, next to the directory with collections."""
-        return Path(self.uri.path) / self.ctx.config.trash_directory
+        return trash_directory_of(self.ctx)
 
     @check_ctx_state
     @CheckStorage(trash=True)

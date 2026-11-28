@@ -282,20 +282,38 @@ class TestMixinEdges:
         assert not (paths.symlink / (inserted_array.id + local_array_adapter.file_ext)).exists()
 
 
-class FirstRenameNotFound:
-    """Stand for ``os.rename``: the first rename moves its file, as another deletion would, and does not find it.
+class SymlinkThenTakeAway:
+    """Stand for ``os.symlink``: makes the symlink, then the collections directory may be taken away.
 
-    :param collections: the collections directory of the storage, taken away by the first rename too; ``None`` - kept
+    :param real: the real ``os.symlink``
+    :param missing: what the creation meets afterwards
     """
 
-    def __init__(self, collections: Path | None) -> None:
+    def __init__(self, real, missing: Missing) -> None:
+        self.real = real
+        self.missing = missing
+
+    def __call__(self, *args, **kwargs) -> None:
+        self.real(*args, **kwargs)
+        self.missing.take_away()
+
+
+class RenameNotFound:
+    """Stand for ``os.rename``: one rename moves its file, as another deletion would, and does not find it.
+
+    :param collections: the collections directory of the storage, taken away by that rename too; ``None`` - kept
+    :param number: which rename does not find its file, counted from 1
+    """
+
+    def __init__(self, collections: Path | None, number: int) -> None:
         self.collections = collections
+        self.number = number
         self.real = os.rename
         self.calls = 0
 
     def __call__(self, source, target, *args, **kwargs):
         self.calls += 1
-        if self.calls > 1:
+        if self.calls != self.number:
             return self.real(source, target, *args, **kwargs)
         self.real(source, Path(target).with_name("moved-by-another"))
         if self.collections is not None:
@@ -418,7 +436,7 @@ class TestDeleteOfNeighbouringArrays:
         array = array_collection.create()
         paths = get_paths(array, array_collection.path)
         file = array.id + local_array_adapter.file_ext
-        mocker.patch.object(os, "rename", side_effect=FirstRenameNotFound(None))
+        mocker.patch.object(os, "rename", side_effect=RenameNotFound(None, number=2))  # the symlink goes first
         local_array_adapter.delete(array, background=False, _empty_trash=True, token=DefaultToken())
         assert not (paths.main / file).exists()
         assert not (paths.symlink / file).exists()
@@ -593,7 +611,12 @@ class TestGetIdByPrimaryAttributes:
         ("attributes", "message"),
         [
             pytest.param({}, "primary_attribute is missing", id="missing"),
-            pytest.param({"primary_attribute": 1, "extra": 2}, "don't exist in schema", id="extra"),
+            pytest.param({"primary_attribute": 1, "extra": 2}, "don't exist in schema: 'extra'$", id="extra"),
+            pytest.param(
+                {"primary_attribute": 1, "zeta": 2, "alpha": 3},
+                "^Some arguments don't exist in schema: 'alpha', 'zeta'$",
+                id="two_extra",
+            ),
         ],
     )
     def test_incomplete_or_extra_attributes_are_refused(
@@ -620,7 +643,12 @@ class TestGetByPrimaryAttributesChecksTheAttributes:
         ("attributes", "message"),
         [
             pytest.param({}, "primary_attribute is missing", id="missing"),
-            pytest.param({"primary_attribute": 1, "extra": 2}, "don't exist in schema", id="extra"),
+            pytest.param({"primary_attribute": 1, "extra": 2}, "don't exist in schema: 'extra'$", id="extra"),
+            pytest.param(
+                {"primary_attribute": 1, "zeta": 2, "alpha": 3},
+                "^Some arguments don't exist in schema: 'alpha', 'zeta'$",
+                id="two_extra",
+            ),
         ],
     )
     def test_incomplete_or_extra_attributes_are_refused(
@@ -1210,8 +1238,8 @@ class TestNotFoundTellsAMissingStorageFromAMissingFile:
         missing = Missing(adapter.collection_path.parent, storage_gone)
         _, symlink = self.files(array)
         mocker.patch.object(
-            os, "rename", side_effect=FirstRenameNotFound(missing.collections if storage_gone else None)
-        )
+            os, "rename", side_effect=RenameNotFound(missing.collections if storage_gone else None, number=2)
+        )  # the symlink goes first, then the main file
         check_not_found(lambda: adapter._delete(symlink), missing, None)
         assert not os.path.lexists(symlink) or storage_gone
 
@@ -1272,13 +1300,7 @@ class TestNotFoundTellsAMissingStorageFromAMissingFile:
         os.remove(main)
         symlink.unlink()
         checked = adapter.collection_path / "absent"
-        make_symlink = os.symlink
-
-        def symlink_then_take_away(*args, **kwargs):
-            make_symlink(*args, **kwargs)
-            missing.take_away()
-
-        mocker.patch.object(os, "symlink", side_effect=symlink_then_take_away)
+        mocker.patch.object(os, "symlink", side_effect=SymlinkThenTakeAway(os.symlink, missing))
         check_not_found(
             lambda: adapter._create_files(array, main, symlink, (checked,)), missing, f"{checked} doesn't exist"
         )
@@ -1310,3 +1332,13 @@ class TestNotFoundTellsAMissingStorageFromAMissingFile:
         missing = Missing(adapter.collection_path.parent, storage_gone)
         missing.take_away()
         check_not_found(lambda: adapter.get_by_id(str(uuid.uuid4()), array._collection, adapter, None), missing, None)
+
+
+@pytest.mark.parametrize("fixture", ["inserted_array", "inserted_varray"])
+def test_symlink_of_an_array_leads_to_its_main_file(request, fixture: str):
+    """The path of the symlink of an Array or a VArray is built in one place for both."""
+    array = request.getfixturevalue(fixture)
+    adapter = array._adapter
+    symlink = adapter._get_symlink_to_file(array)
+    assert symlink.is_symlink()
+    assert os.path.samefile(symlink, adapter._get_main_path_to_file(array))

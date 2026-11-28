@@ -27,19 +27,21 @@ from deker.ABC.base_adapters import BaseArrayAdapter
 from deker.arrays import Array
 from deker.ctx import CTX
 from deker.errors import DekerArrayError, DekerInstanceNotExistsError
-from deker.locks import ReadArrayLock, WriteArrayLock
+from deker.locks import ClearingArrayLock, ReadArrayLock, WaitingReadArrayLock, WriteArrayLock
 from deker.schemas import AttributeSchema
 from deker.tools import get_main_path, get_symlink_path
 from deker.tools.attributes import make_ordered_dict
 from deker.tools.decorators import check_ctx_state
-from deker.tools.path import check_storage_directory
+from deker.tools.path import check_storage_directory, get_temporary_path, raise_not_found
 from deker.types import ArrayMeta, Data, Numeric, Slice
 from deker_tools.cancel import check, mark_started
+from deker_tools.slices import create_shape_from_slice
 from deker_tools.typings import SentinelType
 from numpy import ndarray
 
-from deker_local_adapters.collection_adapter import CheckStorage, check_walk_error
+from deker_local_adapters.collection_adapter import CheckStorage, check_walk_error, link_to_trash
 from deker_local_adapters.mixin import LocalAdapterMixin
+from deker_local_adapters.storage_adapters.hdf5.hdf5_storage_adapter import covers_whole_array
 
 if TYPE_CHECKING:
     from concurrent.futures import ThreadPoolExecutor
@@ -189,8 +191,7 @@ class LocalArrayAdapter(LocalAdapterMixin[Array], BaseArrayAdapter[Path]):
         try:
             data = self.storage_adapter.read_data(filename, array.shape, bounds, array.fill_value, array.dtype)
         except FileNotFoundError:
-            check_storage_directory(self.collection_path.parent)
-            raise DekerInstanceNotExistsError(f"{filename} doesn't exist") from None
+            raise_not_found(filename, self.collection_path.parent)
         check(token)
         return data
 
@@ -210,8 +211,7 @@ class LocalArrayAdapter(LocalAdapterMixin[Array], BaseArrayAdapter[Path]):
         try:
             result = self.storage_adapter.read_meta(filename)
         except FileNotFoundError:
-            check_storage_directory(self.collection_path.parent)
-            raise DekerInstanceNotExistsError(f"{filename} doesn't exist") from None
+            raise_not_found(filename, self.collection_path.parent)
         return result
 
     @check_ctx_state
@@ -253,8 +253,7 @@ class LocalArrayAdapter(LocalAdapterMixin[Array], BaseArrayAdapter[Path]):
                 self.collection_options,
             )
         except FileNotFoundError:
-            check_storage_directory(self.collection_path.parent)
-            raise DekerInstanceNotExistsError(f"{filename} doesn't exist") from None
+            raise_not_found(filename, self.collection_path.parent)
 
     @check_ctx_state
     @CheckStorage()
@@ -283,17 +282,62 @@ class LocalArrayAdapter(LocalAdapterMixin[Array], BaseArrayAdapter[Path]):
                 attributes,
             )
         except FileNotFoundError:
-            check_storage_directory(self.collection_path.parent)
-            raise DekerInstanceNotExistsError(f"{filename} doesn't exist") from None
+            raise_not_found(filename, self.collection_path.parent)
         except Exception as e:
             self.logger.exception(e)
             raise e
 
-    @check_ctx_state
-    @CheckStorage(trash=True)
+    def _discard_new_file(self, temporary: Path) -> None:
+        """Remove the new file of a full clearing that did not replace the main file, with the empty directories above.
+
+        :param temporary: the new file
+        """
+        temporary.unlink(missing_ok=True)
+        self._remove_empty_parents(temporary)
+
+    @ClearingArrayLock()
+    @WaitingReadArrayLock()
+    def _clear_whole(self, array: Array, *, timeout: int | SentinelType, token: AbstractToken) -> None:
+        """Put an empty file in place of the main file of the Array, the old file going to the trash by a hard link.
+
+        Holds the directory of the main file exclusively (another full clearing waits) and the main file shared (the
+        writer is waited for, the readers are not). The metadata of the new file are read from the old file, the new
+        file is created next to it (``get_temporary_path``), the old file is linked into the trash, and the
+        new file replaces it: the path never misses a file, the readers of the old file read it to its end. A failure
+        before the replacement removes the new file and leaves the old one in place. A deletion of the Array meanwhile
+        is found by its missing symlink (the deletion moves the symlink first): the new file follows the Array to the
+        trash.
+
+        :param array: Array instance
+        :param timeout: seconds to wait for each lock as the call gave them; read by the lock decorators of the method
+          (``ClearingArrayLock``, ``WaitingReadArrayLock``), not by its body
+        :param token: token of the write operation
+        :raises DekerLockError: if another full clearing or the writer does not release the Array within the timeout
+        :raises DekerInstanceNotExistsError: if the Array is deleted, also while it is cleared
+        """
+        check(token)
+        filename = self._get_main_path_to_file(array)
+        temporary = get_temporary_path(filename)
+        collections = self.collection_path.parent
+        mark_started(token)
+        try:
+            meta = self.storage_adapter.read_meta(filename)
+            self.storage_adapter.create(temporary, array.shape, dict(meta))
+            link_to_trash(filename, self.trash_resource, collections)
+            os.replace(temporary, filename)
+        except FileNotFoundError:
+            self._discard_new_file(temporary)
+            raise_not_found(filename, collections)
+        except BaseException:
+            self._discard_new_file(temporary)
+            raise
+        if not os.path.lexists(self._get_symlink_to_file(array)):
+            self._move_to_trash(filename)  # deleted meanwhile: the new file follows the Array to the trash
+            raise DekerInstanceNotExistsError(f"{filename} doesn't exist")
+
     @WriteArrayLock()
-    def clear(self, array: Array, bounds: Slice, *, timeout: int | SentinelType, token: AbstractToken) -> None:
-        """Set the cells within the bounds to the fill value, holding the file exclusively.
+    def _clear_part(self, array: Array, bounds: Slice, *, timeout: int | SentinelType, token: AbstractToken) -> None:
+        """Set the cells within the bounds to the fill value in the file, holding it exclusively.
 
         :param array: Array instance
         :param bounds: array bounds to clear
@@ -315,8 +359,47 @@ class LocalArrayAdapter(LocalAdapterMixin[Array], BaseArrayAdapter[Path]):
                 array.fill_value,
             )
         except FileNotFoundError:
-            check_storage_directory(self.collection_path.parent)
-            raise DekerInstanceNotExistsError(f"{filename} doesn't exist") from None
+            raise_not_found(filename, self.collection_path.parent)
+
+    @check_ctx_state
+    @CheckStorage(trash=True)
+    def clear(
+        self,
+        array: Array,
+        bounds: Slice,
+        *,
+        timeout: int | SentinelType,
+        background: bool,
+        _empty_trash: bool,
+        token: AbstractToken,
+    ) -> None:
+        """Set the cells within the bounds to the fill value: every cell by an empty file in place of the file.
+
+        The way is chosen before any lock is taken, by the number of the cells of the bounds (the criterion of the
+        storage adapter, ``covers_whole_array``): every cell is cleared by ``_clear_whole``, which waits for the writer
+        and for another full clearing, never for the readers; a part by ``_clear_part``, which waits for everybody.
+        Only the full clearing puts something in the trash, so only it empties the trash afterwards, out of its locks.
+
+        :param array: Array instance
+        :param bounds: array bounds to clear
+        :param timeout: seconds to wait for each lock as the call gave them; ``Sentinel`` - ``write_lock_timeout`` of
+          the client. Read by the lock decorators of ``_clear_whole`` and ``_clear_part``, not by this method
+        :param background: empty the trash in a daemon thread and return at once; the clearing of a part does not
+          read it
+        :param _empty_trash: empty the trash after the full clearing; ``False`` - leave the old file in the trash. The
+          clearing of a part does not read it
+        :param token: token of the write operation
+        :raises DekerLockError: if the file is not released within the timeout
+        :raises DekerInstanceNotExistsError: if the Array is deleted, also while it is cleared
+        :raises DekerTrashError: if something in the trash is not removed; not with ``background``
+        """
+        check(token)
+        if covers_whole_array(array.shape, create_shape_from_slice(array.shape, bounds)):
+            self._clear_whole(array, timeout=timeout, token=token)
+            if _empty_trash:
+                self.empty_trash(background=background)
+            return
+        self._clear_part(array, bounds, timeout=timeout, token=token)
 
     @check_ctx_state
     @CheckStorage()

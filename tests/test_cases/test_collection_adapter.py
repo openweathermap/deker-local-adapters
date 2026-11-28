@@ -23,6 +23,7 @@ from deker.errors import (
     DekerCollectionAlreadyExistsError,
     DekerCollectionNotExistsError,
     DekerCriticalError,
+    DekerInstanceNotExistsError,
     DekerMemoryError,
     DekerTrashError,
 )
@@ -40,7 +41,7 @@ from tests.parameters.uri import embedded_uri
 import deker_local_adapters.collection_adapter
 
 from deker_local_adapters import AdaptersFactory, LocalCollectionAdapter
-from deker_local_adapters.collection_adapter import empty_trash_directory, move_to_trash
+from deker_local_adapters.collection_adapter import empty_trash_directory, link_to_trash, move_to_trash
 from deker_local_adapters.storage_adapters.hdf5.hdf5_storage_adapter import HDF5StorageAdapter
 
 
@@ -214,6 +215,15 @@ class TestCollectionAdapter:
         finally:
             if col_from_dict:
                 col_from_dict.delete()
+
+    def test_collection_adapter_delete_raises_when_the_directory_cannot_be_removed(
+        self, collection_adapter: LocalCollectionAdapter, array_collection: Collection, mocker: MockerFixture
+    ):
+        """A failure to remove the directory is not swallowed: the collection would stay with its files."""
+        mocker.patch.object(os, "rename", side_effect=PermissionError(errno.EACCES, "read-only storage"))
+        with pytest.raises(PermissionError, match="read-only storage"):
+            collection_adapter.delete(array_collection, background=False, _empty_trash=True, token=DefaultToken())
+        assert os.path.exists(array_collection.path)
 
     @pytest.mark.parametrize("background", [False, True])
     def test_collection_adapter_deletes_collection(
@@ -783,6 +793,8 @@ class TestStorageDirectories:
         storage = tmp_path / "storage"
         with Client(embedded_uri(storage)) as client:
             assert client._adapter.trash_resource == storage / "trash"
+            array_adapter = client._factory.get_array_adapter(storage / "collections" / "c", HDF5StorageAdapter)
+            assert array_adapter.trash_resource == storage / "trash"
             assert sorted(path.name for path in storage.iterdir()) == ["collections", "trash"]
             (storage / "trash" / "left").write_text("file")
         with Client(embedded_uri(storage)):
@@ -835,6 +847,67 @@ class TestStorageDirectories:
             assert client._adapter.is_deleted(collection) is False
             shutil.rmtree(collection.path)
             assert client._adapter.is_deleted(collection) is True
+
+
+class BusyUnlink:
+    """Stand for ``os.unlink``: a file named ``busy`` is busy, the others are removed.
+
+    :param real: the real ``os.unlink``
+    """
+
+    def __init__(self, real) -> None:
+        self.real = real
+
+    def __call__(self, path, *args, **kwargs):
+        if os.path.basename(path) == "busy":
+            raise OSError(errno.EBUSY, os.strerror(errno.EBUSY), path)
+        return self.real(path, *args, **kwargs)
+
+
+class FirstLetsTheOtherGo:
+    """Stand for ``os.unlink``: before its first removal, another removal of the trash runs to its end in a thread.
+
+    :param real: the real ``os.unlink``
+    :param trash: the trash
+    """
+
+    def __init__(self, real, trash: Path) -> None:
+        self.real = real
+        self.trash = trash
+        self.other: list[threading.Thread] = []
+
+    def __call__(self, path, *args, **kwargs):
+        if not self.other:
+            self.other.append(
+                threading.Thread(
+                    target=empty_trash_directory,
+                    args=(self.trash,),
+                    kwargs={"background": False, "logger": logging.getLogger("test")},
+                )
+            )
+            self.other[0].start()
+            self.other[0].join()
+        return self.real(path, *args, **kwargs)
+
+
+class WatchedWalk:
+    """Stand for ``os.walk``: records the thread of the walk, tells it started and waits for a go before walking.
+
+    :param real: the real ``os.walk``
+    :param go: the go; set already for a walk that is only watched
+    """
+
+    def __init__(self, real, go: threading.Event) -> None:
+        self.real = real
+        self.go = go
+        self.started = threading.Event()
+        self.threads: list[threading.Thread] = []
+
+    def __call__(self, *args, **kwargs):
+        self.threads.append(threading.current_thread())
+        self.started.set()
+        self.go.wait()
+        yield from self.real(*args, **kwargs)
 
 
 class TestEmptyTrashDirectory:
@@ -907,14 +980,7 @@ class TestEmptyTrashDirectory:
         (locked / "first").write_text("file")
         (locked / "second").write_text("file")
         (trash / "busy").write_text("file")
-        unlink = os.unlink
-
-        def busy_unlink(path, *args, **kwargs):
-            if os.path.basename(path) == "busy":
-                raise OSError(errno.EBUSY, os.strerror(errno.EBUSY), path)
-            return unlink(path, *args, **kwargs)
-
-        mocker.patch.object(os, "unlink", side_effect=busy_unlink)
+        mocker.patch.object(os, "unlink", side_effect=BusyUnlink(os.unlink))
         locked.chmod(0o500)
         try:
             with pytest.raises(DekerTrashError) as error:
@@ -953,24 +1019,8 @@ class TestEmptyTrashDirectory:
     def test_two_removals_at_once_raise_nothing(self, trash: Path, outside: Path, mocker: MockerFixture):
         """The first removal lets the second one remove everything before its own first removal of a file."""
         self.fill(trash, outside)
-        unlink = os.unlink
-        other: list[threading.Thread] = []
-
-        def first_lets_the_other_go(path, *args, **kwargs):
-            if not other:
-                other.append(
-                    threading.Thread(
-                        target=empty_trash_directory,
-                        args=(trash,),
-                        kwargs={"background": False, "logger": logging.getLogger("test")},
-                    )
-                )
-                other[0].start()
-                other[0].join()
-            return unlink(path, *args, **kwargs)
-
         excepthook = mocker.patch.object(threading, "excepthook")
-        mocker.patch.object(os, "unlink", side_effect=first_lets_the_other_go)
+        mocker.patch.object(os, "unlink", side_effect=FirstLetsTheOtherGo(os.unlink, trash))
         empty_trash_directory(trash, background=False, logger=logging.getLogger("test"))
         excepthook.assert_not_called()
         assert list(trash.iterdir()) == []
@@ -980,27 +1030,18 @@ class TestEmptyTrashDirectory:
         self, trash: Path, mocker: MockerFixture
     ):
         (trash / "left").write_text("file")
-        walk = os.walk
-        started, go = threading.Event(), threading.Event()
-        threads: list[threading.Thread] = []
-
-        def held_walk(*args, **kwargs):
-            threads.append(threading.current_thread())
-            started.set()
-            go.wait()
-            yield from walk(*args, **kwargs)
-
-        mocker.patch.object(os, "walk", side_effect=held_walk)
+        walk = WatchedWalk(os.walk, threading.Event())
+        mocker.patch.object(os, "walk", side_effect=walk)
         executor = ThreadPoolExecutor(1)
         assert empty_trash_directory(trash, background=True, logger=logging.getLogger("test")) is None
-        assert started.wait(10)
+        assert walk.started.wait(10)
         assert (trash / "left").exists()  # returned while the removal waits
-        (thread,) = threads
+        (thread,) = walk.threads
         assert thread is not threading.current_thread()
         assert thread.daemon
         assert thread not in executor._threads
         assert not thread.name.startswith("ThreadPoolExecutor")
-        go.set()
+        walk.go.set()
         thread.join(10)
         executor.shutdown()
         assert list(trash.iterdir()) == []
@@ -1012,19 +1053,13 @@ class TestEmptyTrashDirectory:
         :param trash: the trash
         :param mocker: mocker fixture
         """
-        walk = os.walk
-        threads: list[threading.Thread] = []
-        started = threading.Event()
-
-        def watched_walk(*args, **kwargs):
-            threads.append(threading.current_thread())
-            started.set()
-            yield from walk(*args, **kwargs)
-
-        mocker.patch.object(os, "walk", side_effect=watched_walk)
+        go = threading.Event()
+        go.set()  # the walk is watched, not held
+        walk = WatchedWalk(os.walk, go)
+        mocker.patch.object(os, "walk", side_effect=walk)
         empty_trash_directory(trash, background=True, logger=logging.getLogger("test.trash"))
-        assert started.wait(10)
-        threads[0].join(10)
+        assert walk.started.wait(10)
+        walk.threads[0].join(10)
 
     def test_error_in_the_background_goes_to_the_log(
         self, trash: Path, mocker: MockerFixture, caplog: pytest.LogCaptureFixture
@@ -1150,6 +1185,62 @@ class TestMoveToTrash:
         assert not gone.exists()  # not made again
         if directory == "trash":
             assert source.read_text() == "content"  # left where it was
+
+
+class TestLinkToTrash:
+    """The only code of the hard link to the trash: the file stays at its path, a second name in the trash under a
+    flat random name, as the move gives."""
+
+    @pytest.fixture
+    def storage(self, tmp_path: Path) -> Path:
+        """A storage of the test: its collections directory with a file of an array, and its trash.
+
+        :param tmp_path: directory of the test
+        """
+        storage = tmp_path / "storage"
+        (storage / "collections" / "c" / "array_data").mkdir(parents=True)
+        (storage / "collections" / "c" / "array_data" / "a.hdf5").write_text("content")
+        (storage / "trash").mkdir()
+        return storage
+
+    def test_linked_under_a_flat_random_name(self, storage: Path, mocker: MockerFixture):
+        source = storage / "collections" / "c" / "array_data" / "a.hdf5"
+        link = mocker.spy(os, "link")
+        assert link_to_trash(source, storage / "trash", storage / "collections") is None
+        (linked,) = (storage / "trash").iterdir()
+        link.assert_called_once_with(source, linked)
+        assert len(linked.name) == 32
+        assert int(linked.name, 16) >= 0
+        assert os.path.samefile(source, linked)
+        assert source.read_text() == "content"
+
+    def test_links_of_one_file_get_their_own_names(self, storage: Path):
+        source = storage / "collections" / "c" / "array_data" / "a.hdf5"
+        for _ in range(2):
+            link_to_trash(source, storage / "trash", storage / "collections")
+        assert len(list((storage / "trash").iterdir())) == 2
+
+    def test_missing_source_is_a_missing_instance(self, storage: Path, mocker: MockerFixture):
+        """Unlike the move, a missing file is an error: the array was deleted meanwhile."""
+        source = storage / "collections" / "c" / "array_data" / "gone.hdf5"
+        critical = mocker.patch.object(logging.getLogger("Deker"), "critical")
+        with pytest.raises(DekerInstanceNotExistsError) as error:
+            link_to_trash(source, storage / "trash", storage / "collections")
+        assert str(error.value) == f"{source} doesn't exist"
+        assert list((storage / "trash").iterdir()) == []
+        critical.assert_not_called()
+
+    @pytest.mark.parametrize("directory", ["trash", "collections"])
+    def test_missing_storage_directory_is_critical(self, storage: Path, mocker: MockerFixture, directory: str):
+        source = storage / "collections" / "c" / "array_data" / "a.hdf5"
+        gone = storage / directory
+        gone.rename(storage / "away")
+        critical = mocker.patch.object(logging.getLogger("Deker"), "critical")
+        with pytest.raises(DekerCriticalError) as error:
+            link_to_trash(source, storage / "trash", storage / "collections")
+        assert str(error.value) == MISSING.format(gone)
+        critical.assert_called_once_with(MISSING.format(gone))
+        assert not gone.exists()
 
 
 class TestIterationTellsAMissingStorageFromAMissingFile:

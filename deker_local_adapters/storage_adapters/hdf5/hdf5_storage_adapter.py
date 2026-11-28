@@ -73,6 +73,20 @@ def open_file(path: Path, mode: str) -> h5py.File:
         raise FileNotFoundError(errno.ENOENT, os.strerror(errno.ENOENT), str(path)) from error
 
 
+def covers_whole_array(array_shape: tuple[int, ...], subset_shape: tuple[int, ...]) -> bool:
+    """Check that a region selects every cell of the array: the only criterion of a whole array.
+
+    The shapes are compared by the number of cells, not by the dimensions: an integer index drops a
+    dimension of size 1 and still selects every cell, while a stride over a whole axis does not. The writes and
+    the clearings of the files take it, and the array adapter chooses the full clearing of an Array by it.
+
+    :param array_shape: shape of the array
+    :param subset_shape: shape of the region selected by the index expression
+    :returns: ``True`` if the region is the whole array
+    """
+    return calculate_total_cells_in_array(subset_shape) == calculate_total_cells_in_array(array_shape)
+
+
 class HDF5StorageAdapter(SelfLoggerMixin, BaseStorageAdapter[HDF5Options]):
     """Local HDF5 storage adapter.
 
@@ -97,19 +111,6 @@ class HDF5StorageAdapter(SelfLoggerMixin, BaseStorageAdapter[HDF5Options]):
         if np.isnan(fill_value):
             return int(np.count_nonzero(np.isnan(array)))
         return int(np.count_nonzero(array == fill_value))
-
-    @staticmethod
-    def _covers_whole_array(array_shape: tuple[int, ...], subset_shape: tuple[int, ...]) -> bool:
-        """Check that a region selects every cell of the array.
-
-        The shapes are compared by the number of cells, not by the dimensions: an integer index drops a
-        dimension of size 1 and still selects every cell, while a stride over a whole axis does not.
-
-        :param array_shape: shape of the array
-        :param subset_shape: shape of the region selected by the index expression
-        :returns: ``True`` if the region is the whole array
-        """
-        return calculate_total_cells_in_array(subset_shape) == calculate_total_cells_in_array(array_shape)
 
     @staticmethod
     def _create_meta_dataset(f: h5py.File, meta: str | bytes) -> Dataset:
@@ -312,7 +313,7 @@ class HDF5StorageAdapter(SelfLoggerMixin, BaseStorageAdapter[HDF5Options]):
                 forward, flipped = positive_bounds(shape, bounds)
                 data = flip_axes(data, flipped)
 
-                if self._covers_whole_array(shape, subset_shape):
+                if covers_whole_array(shape, subset_shape):
                     # every cell is replaced: the old content and the old counter play no part in the result
                     empty_cells = fill_values_after
                     if empty_cells >= total_cells and ds is not None:
@@ -411,7 +412,7 @@ class HDF5StorageAdapter(SelfLoggerMixin, BaseStorageAdapter[HDF5Options]):
                     total_cells = calculate_total_cells_in_array(array_shape)
                     subset_shape = create_shape_from_slice(array_shape, bounds)
 
-                    if self._covers_whole_array(array_shape, subset_shape):
+                    if covers_whole_array(array_shape, subset_shape):
                         # the whole array is cleared
                         del f["data"]
                         empty_cells = total_cells

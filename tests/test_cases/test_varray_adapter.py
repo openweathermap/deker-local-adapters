@@ -16,6 +16,7 @@ from deker.collection import Collection
 from deker.errors import DekerArrayError, DekerInstanceNotExistsError, DekerValidationError
 from deker.schemas import AttributeSchema, DimensionSchema, VArraySchema
 from deker.tools import get_paths
+from deker.tools.path import is_temporary_path
 from deker_tools.cancel import TokenCancelledError
 from deker_tools.path import is_empty
 from deker_tools.typings import Sentinel
@@ -36,12 +37,12 @@ class PausedAfterReplace:
     left the update. Every wait is bounded, so a broken order fails instead of hanging.
     """
 
-    def __init__(self, first: threading.Thread):
+    def __init__(self, first: threading.Thread, first_done: threading.Event):
         self.first = first
         self.real = os.replace
         self.first_replaced = threading.Event()
         self.second_at_replace = threading.Event()
-        self.first_done = threading.Event()
+        self.first_done = first_done
 
     def __call__(self, source, target) -> None:
         if threading.current_thread() is self.first:
@@ -52,6 +53,30 @@ class PausedAfterReplace:
         self.second_at_replace.set()
         self.first_done.wait(10)
         self.real(source, target)
+
+
+class FirstUpdate:
+    """The update of the custom attributes by the first writer, run in its thread; it tells when it has left.
+
+    :param adapter: the VArray adapter
+    :param varray: the VArray of the first writer
+    """
+
+    def __init__(self, adapter: LocalVArrayAdapter, varray: VArray):
+        self.adapter = adapter
+        self.varray = varray
+        self.errors: list[BaseException] = []
+        self.done = threading.Event()
+
+    def __call__(self) -> None:
+        try:
+            self.adapter.update_meta_custom_attributes(
+                self.varray, {"custom_attribute": 0.1}, timeout=Sentinel, token=DefaultToken()
+            )
+        except BaseException as e:  # noqa: BLE001  # reported by the assertion of the test
+            self.errors.append(e)
+        finally:
+            self.done.set()
 
 
 class MovedAwayOnCall:
@@ -373,20 +398,9 @@ class TestVArrayAdapterMethods:
             array_adapter=varray_with_attributes._VArray__array_adapter,
         )
         main = adapter._get_main_path_to_file(varray_with_attributes)
-        errors: list[BaseException] = []
-
-        def update_first() -> None:
-            try:
-                adapter.update_meta_custom_attributes(
-                    varray_with_attributes, {"custom_attribute": 0.1}, timeout=Sentinel, token=DefaultToken()
-                )
-            except BaseException as e:  # noqa: BLE001  # reported by the assertion below
-                errors.append(e)
-            finally:
-                probe.first_done.set()
-
+        update_first = FirstUpdate(adapter, varray_with_attributes)
         first = threading.Thread(target=update_first)
-        probe = PausedAfterReplace(first)
+        probe = PausedAfterReplace(first, update_first.done)
         with mock.patch.object(os, "replace", probe):
             first.start()
             try:
@@ -397,7 +411,7 @@ class TestVArrayAdapterMethods:
             finally:
                 probe.second_at_replace.set()
                 first.join(10)
-        assert errors == []
+        assert update_first.errors == []
         assert adapter.read_meta(varray_with_attributes)["custom_attributes"]["custom_attribute"] == 0.2
         assert second.custom_attributes["custom_attribute"] == 0.2
         assert [path.name for path in main.parent.iterdir()] == [main.name]
@@ -418,7 +432,14 @@ class TestActions:
         filename = paths.main / (str(inserted_varray.id) + varray_adapter.file_ext)
         assert filename.exists()
         with pytest.raises(NotImplementedError):
-            varray_adapter.clear(inserted_varray, np.index_exp[:], timeout=Sentinel, token=DefaultToken())
+            varray_adapter.clear(
+                inserted_varray,
+                np.index_exp[:],
+                timeout=Sentinel,
+                background=False,
+                _empty_trash=True,
+                token=DefaultToken(),
+            )
 
     def test_varray_adapter_read_data(self, root_path, inserted_varray: VArray, ctx):
         """Tests read data method is not implemented.
@@ -506,8 +527,11 @@ class TestVArrayAdapterCancellation:
     @pytest.mark.parametrize("method", ["read_data", "update", "clear"])
     def test_data_methods_are_not_implemented(self, inserted_varray: VArray, method):
         args = (np.index_exp[:], 1.0) if method == "update" else (np.index_exp[:],)
+        flags = {"background": False, "_empty_trash": True} if method == "clear" else {}
         with pytest.raises(NotImplementedError):
-            getattr(inserted_varray._adapter, method)(inserted_varray, *args, timeout=Sentinel, token=DefaultToken())
+            getattr(inserted_varray._adapter, method)(
+                inserted_varray, *args, timeout=Sentinel, token=DefaultToken(), **flags
+            )
 
 
 class TestVArrayAdapterOfAFileGone:
@@ -651,7 +675,9 @@ VARRAY_METHODS = [
     ),
     (
         "clear",
-        lambda adapter, varray: adapter.clear(varray, np.index_exp[:], timeout=Sentinel, token=DefaultToken()),
+        lambda adapter, varray: adapter.clear(
+            varray, np.index_exp[:], timeout=Sentinel, background=False, _empty_trash=True, token=DefaultToken()
+        ),
         True,
     ),
     (
@@ -736,7 +762,8 @@ class TestNotFoundTellsAMissingStorageFromAMissingFile:
             f"{filename} doesn't exist",
         )
         assert opening.calls == 2
-        assert not filename.with_name(filename.name + ".tmp").exists()
+        if filename.parent.is_dir():  # gone with the collections directory otherwise
+            assert [path.name for path in filename.parent.iterdir() if is_temporary_path(path)] == []
 
     @pytest.mark.parametrize("storage_gone", STORAGE_GONE)
     def test_symlink_not_found_after_the_replace_by_the_update(

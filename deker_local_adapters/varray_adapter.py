@@ -29,7 +29,7 @@ from deker.errors import DekerArrayError, DekerInstanceNotExistsError
 from deker.locks import UpdateMetaAttributeLock
 from deker.tools import get_paths
 from deker.tools.decorators import check_ctx_state
-from deker.tools.path import check_storage_directory
+from deker.tools.path import get_temporary_path, raise_not_found
 from deker.types import ArrayMeta, Data, Numeric, Slice
 from deker_tools.cancel import check, mark_started
 from deker_tools.typings import SentinelType
@@ -104,13 +104,24 @@ class LocalVArrayAdapter(LocalAdapterMixin[VArray], BaseVArrayAdapter[Path]):
 
     @check_ctx_state
     @CheckStorage(trash=True)
-    def clear(self, array: "VArray", bounds: Slice, *, timeout: int | SentinelType, token: AbstractToken) -> None:
+    def clear(
+        self,
+        array: "VArray",
+        bounds: Slice,
+        *,
+        timeout: int | SentinelType,
+        background: bool,
+        _empty_trash: bool,
+        token: AbstractToken,
+    ) -> None:
         """Not implemented: a VArray holds no data, a VSubset clears its Arrays.
 
         :param array: VArray instance
         :param bounds: bounds to clear
         :param timeout: timeout of the write; taken for the common signature of the adapters and not used: the
           method only raises
+        :param background: taken for the common signature of the adapters and not used: the method only raises
+        :param _empty_trash: taken for the common signature of the adapters and not used: the method only raises
         :param token: token of the write
         :raises NotImplementedError: always
         """
@@ -142,14 +153,6 @@ class LocalVArrayAdapter(LocalAdapterMixin[VArray], BaseVArrayAdapter[Path]):
         """
         with open(main_filename, "x", encoding="utf-8") as f:
             f.write(array._create_meta())
-
-    def _get_symlink_to_file(self, array: VArray) -> Path:
-        """Get the path of the symlink of the VArray.
-
-        :param array: VArray instance
-        :returns: path of the symlink
-        """
-        return get_paths(array, self.collection_path).symlink / (array.id + self.file_ext)
 
     @check_ctx_state
     @CheckStorage(trash=True)
@@ -200,8 +203,7 @@ class LocalVArrayAdapter(LocalAdapterMixin[VArray], BaseVArrayAdapter[Path]):
                 meta = json.loads(data)
                 return meta
         except FileNotFoundError:
-            check_storage_directory(self.collection_path.parent)
-            raise DekerInstanceNotExistsError(f"{filename} doesn't exist") from None
+            raise_not_found(filename, self.collection_path.parent)
         except Exception as e:
             raise DekerArrayError(f"VArray metadata cannot be read from {filename}: {e}")
 
@@ -230,15 +232,14 @@ class LocalVArrayAdapter(LocalAdapterMixin[VArray], BaseVArrayAdapter[Path]):
         """
         check(token)
         filename = self._get_main_path_to_file(array)
-        temporary = filename.with_name(filename.name + ".tmp")
+        temporary = get_temporary_path(filename)
         mark_started(token)
         try:
             try:
                 with open(filename, encoding="utf-8") as f:
                     meta = json.loads(f.read())
             except FileNotFoundError:
-                check_storage_directory(self.collection_path.parent)
-                raise DekerInstanceNotExistsError(f"{filename} doesn't exist") from None
+                raise_not_found(filename, self.collection_path.parent)
             meta["custom_attributes"] = attributes
             json_meta = json.dumps(meta, default=str)
             try:
@@ -247,8 +248,7 @@ class LocalVArrayAdapter(LocalAdapterMixin[VArray], BaseVArrayAdapter[Path]):
                 os.replace(temporary, filename)
             except FileNotFoundError:
                 temporary.unlink(missing_ok=True)
-                check_storage_directory(self.collection_path.parent)
-                raise DekerInstanceNotExistsError(f"{filename} doesn't exist") from None  # deleted meanwhile
+                raise_not_found(filename, self.collection_path.parent)  # deleted meanwhile
             except BaseException:
                 temporary.unlink(missing_ok=True)
                 raise

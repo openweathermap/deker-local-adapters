@@ -21,7 +21,7 @@ from pytest_mock import MockerFixture
 from tests.parameters.index_exp_params import array_step_cases, invalid_index_params, valid_index_exp_params
 
 from deker_local_adapters.storage_adapters.hdf5.hdf5_options import HDF5CompressionOpts, HDF5Options
-from deker_local_adapters.storage_adapters.hdf5.hdf5_storage_adapter import HDF5StorageAdapter
+from deker_local_adapters.storage_adapters.hdf5.hdf5_storage_adapter import HDF5StorageAdapter, covers_whole_array
 
 SHAPE = (100,)
 DTYPE = np.float64
@@ -1183,3 +1183,18 @@ class TestChildProcess:
             [sys.executable, "-c", CHILD_READ_WITH_H5PY_ALONE, str(path)], capture_output=True, text=True, check=False
         )
         assert (child.returncode, child.stdout) == (0, "True True\n"), child.stderr
+
+
+@pytest.mark.parametrize(
+    ("array_shape", "index_exp", "whole"),
+    [
+        pytest.param((10, 10), np.index_exp[:], True, id="all"),
+        pytest.param((10, 10), np.index_exp[::-1, :], True, id="reversed"),
+        pytest.param((1, 4), np.index_exp[0], True, id="integer-index-on-an-axis-of-size-1"),
+        pytest.param((10, 10), np.index_exp[0], False, id="integer-index"),
+        pytest.param((10, 10), np.index_exp[::2], False, id="stride"),
+        pytest.param((10, 10), np.index_exp[1:], False, id="part"),
+    ],
+)
+def test_covers_whole_array_counts_the_cells(array_shape: tuple[int, ...], index_exp, whole: bool):
+    assert covers_whole_array(array_shape, create_shape_from_slice(array_shape, index_exp)) is whole

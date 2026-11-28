@@ -325,12 +325,12 @@ class TestArrayAdapter:
         assert not paths.main.exists()
         moved = sorted(trash.iterdir(), key=os.path.islink)
         assert len(moved) == 2
-        assert h5py.is_hdf5(moved[0])  # the main file, then its symlink, which still names the main file
+        assert h5py.is_hdf5(moved[0])  # the symlink, then the main file; the symlink still names the main file
         assert moved[1].readlink() == mainfile
         array_adapter.empty_trash(background=False)
         assert list(trash.iterdir()) == []
 
-    def test_array_adapter_delete_moves_the_main_file_then_the_symlink(
+    def test_array_adapter_delete_moves_the_symlink_then_the_main_file(
         self, inserted_array: Array, mocker: MockerFixture
     ):
         adapter = inserted_array._adapter
@@ -338,7 +338,7 @@ class TestArrayAdapter:
         symlink = get_paths(inserted_array, adapter.collection_path).symlink / main.name
         move = mocker.spy(deker_local_adapters.mixin, "move_to_trash")
         adapter.delete(inserted_array, background=False, _empty_trash=True, token=DefaultToken())
-        assert [call.args[0] for call in move.call_args_list] == [main, symlink]
+        assert [call.args[0] for call in move.call_args_list] == [symlink, main]
         assert list(trash_of(adapter).iterdir()) == []
 
     @pytest.mark.parametrize("background", [False, True])
@@ -409,7 +409,9 @@ class TestArrayAdapter:
         array_adapter = factory.get_array_adapter(coll_path, HDF5StorageAdapter)
         filename = paths.main / (inserted_array.id + factory.ctx.storage_adapter.file_ext)
         assert filename.exists()
-        array_adapter.clear(inserted_array, np.index_exp[:], timeout=Sentinel, token=DefaultToken())
+        array_adapter.clear(
+            inserted_array, np.index_exp[:], timeout=Sentinel, background=False, _empty_trash=True, token=DefaultToken()
+        )
         with h5py.File(filename, "r+") as f:
             ds = f.get("data")
             assert ds is None
@@ -594,7 +596,9 @@ class TestArrayAdapterBounds:
         adapter = self.adapter_of(root_path, factory, inserted_array)
         expected = array_data.copy()
         expected[index_exp] = np.nan
-        adapter.clear(inserted_array, index_exp, timeout=Sentinel, token=DefaultToken())
+        adapter.clear(
+            inserted_array, index_exp, timeout=Sentinel, background=False, _empty_trash=True, token=DefaultToken()
+        )
         assert np.array_equal(
             np.asarray(adapter.read_data(inserted_array, np.index_exp[:], timeout=Sentinel, token=DefaultToken())),
             expected,
@@ -623,7 +627,7 @@ def write_update(adapter, array, **kwargs):
 
 
 def write_clear(adapter, array, **kwargs):
-    adapter.clear(array, np.index_exp[0, 0, 0], **kwargs)
+    adapter.clear(array, np.index_exp[0, 0, 0], background=False, _empty_trash=True, **kwargs)
 
 
 def write_attributes(adapter, array, **kwargs):
@@ -793,10 +797,10 @@ class TestDeleteAllByVidCancellation:
     def test_arrays_are_moved_by_their_symlinks_without_metadata_and_locks(
         self, inserted_varray: VArray, array_adapter, mocker: MockerFixture
     ):
-        """Each Array: its main file (the target of its symlink), then its symlink; a writer holding one is no bar."""
+        """Each Array: its symlink, then its main file (the target of the symlink); a writer holding one is no bar."""
         symlinks = list(array_adapter._adapter_iter(inserted_varray.id))
         assert len(symlinks) > 1
-        expected = [path for symlink in symlinks for path in (symlink.readlink(), symlink)]
+        expected = [path for symlink in symlinks for path in (symlink, symlink.readlink())]
         read_meta = mocker.spy(array_adapter, "read_meta")
         move = mocker.spy(deker_local_adapters.mixin, "move_to_trash")
         with Flock(symlinks[0].readlink()):
@@ -1056,7 +1060,9 @@ ARRAY_METHODS = [
     ("iteration of a VArray", lambda adapter, array: list(adapter._adapter_iter(str(uuid4()))), False),
     (
         "clear",
-        lambda adapter, array: adapter.clear(array, np.index_exp[:], timeout=Sentinel, token=DefaultToken()),
+        lambda adapter, array: adapter.clear(
+            array, np.index_exp[:], timeout=Sentinel, background=False, _empty_trash=True, token=DefaultToken()
+        ),
         True,
     ),
     (
@@ -1125,8 +1131,24 @@ class TestNotFoundTellsAMissingStorageFromAMissingFile:
             ),
             pytest.param(
                 "clear_data",
-                lambda adapter, array: adapter.clear(array, np.index_exp[:], timeout=Sentinel, token=DefaultToken()),
-                id="clear",
+                lambda adapter, array: adapter.clear(
+                    array, np.index_exp[0], timeout=Sentinel, background=False, _empty_trash=True, token=DefaultToken()
+                ),
+                id="clear of a part",
+            ),
+            pytest.param(
+                "read_meta",
+                lambda adapter, array: adapter.clear(
+                    array, np.index_exp[:], timeout=Sentinel, background=False, _empty_trash=True, token=DefaultToken()
+                ),
+                id="clear of the whole: metadata",
+            ),
+            pytest.param(
+                "create",
+                lambda adapter, array: adapter.clear(
+                    array, np.index_exp[:], timeout=Sentinel, background=False, _empty_trash=True, token=DefaultToken()
+                ),
+                id="clear of the whole: new file",
             ),
         ],
     )
@@ -1166,3 +1188,156 @@ class TestNotFoundTellsAMissingStorageFromAMissingFile:
         missing.take_away()
         attributes = (AttributeSchema(name="vid", dtype=str, primary=True),)
         check_not_found(lambda: adapter._get_symlink_filename(str(uuid4()), (0,), attributes), missing, None)
+
+
+def clear_whole(adapter: LocalArrayAdapter, array: Array) -> None:
+    """Clear every cell of an Array through its adapter, emptying the trash.
+
+    :param adapter: the adapter of the Array
+    :param array: the Array
+    """
+    adapter.clear(array, np.index_exp[:], timeout=Sentinel, background=False, _empty_trash=True, token=DefaultToken())
+
+
+class ReplaceThenMove:
+    """Stand for ``os.replace``: replaces, then moves a path away, as a deletion of the Array does meanwhile.
+
+    :param real: the real ``os.replace``
+    :param path: what the deletion moves
+    :param target: where it goes
+    """
+
+    def __init__(self, real, path: Path, target: Path) -> None:
+        self.real = real
+        self.path = path
+        self.target = target
+
+    def __call__(self, source, target, *args, **kwargs):
+        self.real(source, target, *args, **kwargs)
+        os.rename(self.path, self.target)
+
+
+class TestClearOfTheWholeArray:
+    """The adapter clears a subset of every cell by the replacement of the file, other subsets in place; the choice is
+    made before any lock is taken."""
+
+    @pytest.mark.parametrize(
+        ("bounds", "whole"),
+        [
+            pytest.param(np.index_exp[:], True, id="all"),
+            pytest.param(np.index_exp[...], True, id="ellipsis"),
+            pytest.param(np.index_exp[0:10, :, ::-1], True, id="reversed"),
+            pytest.param(np.index_exp[0], False, id="integer"),
+            pytest.param(np.index_exp[::2], False, id="stride"),
+        ],
+    )
+    @pytest.mark.parametrize("background", [False, True])
+    def test_way_and_emptying_are_chosen_by_the_cells(
+        self, inserted_array: Array, mocker: MockerFixture, bounds, whole: bool, background: bool
+    ):
+        adapter = inserted_array._adapter
+        replace = mocker.spy(adapter, "_clear_whole")
+        in_place = mocker.spy(adapter, "_clear_part")
+        empty = mocker.patch.object(adapter, "empty_trash")
+        adapter.clear(
+            inserted_array, bounds, timeout=Sentinel, background=background, _empty_trash=True, token=DefaultToken()
+        )
+        assert (replace.call_count, in_place.call_count) == ((1, 0) if whole else (0, 1))
+        assert [call.kwargs for call in empty.call_args_list] == ([{"background": background}] if whole else [])
+        mocker.stopall()
+        adapter.empty_trash(background=False)
+
+    def test_without_emptying_the_trash_only_the_link_is_left(self, inserted_array: Array, mocker: MockerFixture):
+        adapter = inserted_array._adapter
+        main = adapter._get_main_path_to_file(inserted_array)
+        before = os.stat(main).st_ino
+        empty = mocker.spy(adapter, "empty_trash")
+        adapter.clear(
+            inserted_array, np.index_exp[:], timeout=Sentinel, background=True, _empty_trash=False, token=DefaultToken()
+        )
+        empty.assert_not_called()
+        assert [os.stat(path).st_ino for path in trash_of(adapter).iterdir()] == [before]
+        adapter.empty_trash(background=False)
+
+    def test_cancelled_before_the_start_changes_nothing(self, inserted_array: Array):
+        adapter = inserted_array._adapter
+        main = adapter._get_main_path_to_file(inserted_array)
+        before = os.stat(main).st_ino
+        token = SimpleToken()
+        token.cancel()
+        with pytest.raises(TokenCancelledError):
+            adapter.clear(
+                inserted_array, np.index_exp[:], timeout=Sentinel, background=False, _empty_trash=True, token=token
+            )
+        assert os.stat(main).st_ino == before
+        assert list(trash_of(adapter).iterdir()) == []
+
+    @pytest.mark.parametrize("error", [OSError("refused"), KeyboardInterrupt()], ids=["error", "interrupt"])
+    def test_failed_replace_removes_the_new_file(self, inserted_array: Array, mocker: MockerFixture, error):
+        adapter = inserted_array._adapter
+        main = adapter._get_main_path_to_file(inserted_array)
+        mocker.patch.object(os, "replace", side_effect=error)
+        with pytest.raises(type(error)) as raised:
+            clear_whole(adapter, inserted_array)
+        assert raised.value is error
+        assert os.listdir(main.parent) == [main.name]
+        mocker.stopall()
+        adapter.empty_trash(background=False)
+
+    @pytest.fixture
+    def own_array(self, own_client: Client, array_schema: ArraySchema) -> Array:
+        """An Array of a storage of the test's own.
+
+        :param own_client: client of the storage
+        :param array_schema: schema of the collection
+        """
+        return own_client.create_collection("own", array_schema).create()
+
+    @pytest.mark.parametrize("storage_gone", STORAGE_GONE)
+    def test_new_file_lost_before_the_replace(self, own_array: Array, mocker: MockerFixture, storage_gone: bool):
+        """The new file is gone at the replace: its directory is gone, the Array is deleted."""
+        adapter = own_array._adapter
+        main = adapter._get_main_path_to_file(own_array)
+        missing = Missing(adapter.collection_path.parent, storage_gone)
+        mocker.patch.object(os, "replace", side_effect=missing)
+        check_not_found(lambda: clear_whole(adapter, own_array), missing, f"{main} doesn't exist")
+        if not storage_gone:
+            assert os.listdir(main.parent) == [main.name]
+
+    @pytest.mark.parametrize("storage_gone", STORAGE_GONE)
+    def test_directory_of_the_main_file_not_found_by_its_lock(
+        self, own_array: Array, tmp_path: Path, storage_gone: bool
+    ):
+        adapter = own_array._adapter
+        directory = adapter._get_main_path_to_file(own_array).parent
+        directory.rename(tmp_path / "away")
+        missing = Missing(adapter.collection_path.parent, storage_gone)
+        missing.take_away()
+        check_not_found(
+            lambda: adapter._clear_whole(own_array, timeout=Sentinel, token=DefaultToken()),
+            missing,
+            f"{directory} doesn't exist",
+        )
+
+    def test_symlink_gone_after_the_replace_takes_the_new_file_to_the_trash(
+        self, inserted_array: Array, mocker: MockerFixture
+    ):
+        adapter = inserted_array._adapter
+        main = adapter._get_main_path_to_file(inserted_array)
+        symlink = adapter._get_symlink_to_file(inserted_array)
+        mocker.patch.object(os, "replace", side_effect=ReplaceThenMove(os.replace, symlink, trash_of(adapter) / "gone"))
+        with pytest.raises(DekerInstanceNotExistsError) as error:
+            clear_whole(adapter, inserted_array)
+        assert str(error.value) == f"{main} doesn't exist"
+        assert not main.parent.exists()
+        mocker.stopall()
+        adapter.empty_trash(background=False)
+
+    def test_another_clearing_is_waited_for(self, inserted_array: Array):
+        adapter = inserted_array._adapter
+        directory = adapter._get_main_path_to_file(inserted_array).parent
+        with Flock(directory), pytest.raises(DekerLockError) as error:
+            adapter.clear(
+                inserted_array, np.index_exp[:], timeout=1, background=False, _empty_trash=True, token=DefaultToken()
+            )
+        assert str(error.value) == f"{inserted_array} is locked by another clearing"

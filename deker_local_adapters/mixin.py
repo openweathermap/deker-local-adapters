@@ -32,7 +32,7 @@ from deker.flock import Flock
 from deker.log import SelfLoggerMixin
 from deker.tools import get_main_path, get_paths, get_symlink_path
 from deker.tools.decorators import check_ctx_state
-from deker.tools.path import check_storage_directory
+from deker.tools.path import check_storage_directory, raise_not_found
 from deker.types import ArrayMeta
 from deker.types.private.typings import ArrayT
 from deker_tools.cancel import check, mark_started, resolve_timeout
@@ -44,6 +44,7 @@ from deker_local_adapters.collection_adapter import (
     check_walk_error,
     empty_trash_directory,
     move_to_trash,
+    trash_directory_of,
 )
 from deker_local_adapters.errors import DekerBrokenSymlinkError
 
@@ -107,7 +108,7 @@ class LocalAdapterMixin(SelfLoggerMixin, IArrayAdapter[Path, ArrayT]):
     @property
     def trash_resource(self) -> Path:
         """Return a path to the trash of the storage, next to the directory with collections."""
-        return Path(self.uri.path) / self.ctx.config.trash_directory
+        return trash_directory_of(self.ctx)
 
     def _move_to_trash(self, file: Path) -> None:
         """Move a file or a symlink of an array to the trash, then remove the directories above it that become empty.
@@ -118,7 +119,7 @@ class LocalAdapterMixin(SelfLoggerMixin, IArrayAdapter[Path, ArrayT]):
         self._remove_empty_parents(file)
 
     def _delete(self, symlink: Path) -> None:
-        """Move the main file the symlink points to, then the symlink, to the trash; empty directories above go too.
+        """Move the symlink, then the main file it points to, to the trash; empty directories above go too.
 
         The directories above both files are removed while they are empty, up to the data and symlinks
         directories of the collection, which stay. A missing symlink leaves nothing to move; a missing main file is
@@ -131,13 +132,21 @@ class LocalAdapterMixin(SelfLoggerMixin, IArrayAdapter[Path, ArrayT]):
         except FileNotFoundError:
             check_storage_directory(self.collection_path.parent)
             return  # no symlink: nothing to delete
-        for file in (data, symlink):
+        for file in (symlink, data):  # without its symlink the array is not found: a full clearing sees it deleted
             self._move_to_trash(file)
+
+    def _get_symlink_to_file(self, array: ArrayT) -> Path:
+        """Get the path of the symlink of the array, by its primary attributes.
+
+        :param array: Array or VArray
+        :returns: path of the symlink
+        """
+        return get_paths(array, self.collection_path).symlink / (array.id + self.file_ext)
 
     @check_ctx_state
     @CheckStorage(trash=True)
     def delete(self, array: ArrayT, *, background: bool, _empty_trash: bool, token: AbstractToken) -> None:
-        """Move the main file of the array, then its symlink, to the trash, taking no lock; then empty the trash.
+        """Move the symlink of the array, then its main file, to the trash, taking no lock; then empty the trash.
 
         The readers and the writer that hold the main file go on with it in the trash. ``LocalVArrayAdapter`` moves
         the files of a VArray its own way.
@@ -150,9 +159,7 @@ class LocalAdapterMixin(SelfLoggerMixin, IArrayAdapter[Path, ArrayT]):
         check(token)
         mark_started(token)
         try:
-            paths = get_paths(array, self.collection_path)
-            filename = array.id + self.file_ext
-            self._delete(paths.symlink / filename)
+            self._delete(self._get_symlink_to_file(array))
 
         except Exception as e:
             self.logger.exception(e)
@@ -221,8 +228,7 @@ class LocalAdapterMixin(SelfLoggerMixin, IArrayAdapter[Path, ArrayT]):
         try:
             empty = is_empty(file.parent)
         except NotADirectoryError:
-            check_storage_directory(self.collection_path.parent)
-            raise DekerInstanceNotExistsError(f"{file.parent} doesn't exist") from None
+            raise_not_found(file.parent, self.collection_path.parent)
         if not empty:
             message = f"File {file.resolve()} already exists"
             self.logger.warning(message)
@@ -265,8 +271,7 @@ class LocalAdapterMixin(SelfLoggerMixin, IArrayAdapter[Path, ArrayT]):
                 token=token,
             )
         except FileNotFoundError:
-            check_storage_directory(self.collection_path.parent)
-            raise DekerInstanceNotExistsError(f"{directory} doesn't exist") from None
+            raise_not_found(directory, self.collection_path.parent)
         if not taken:
             raise DekerLockError(f"Directory {directory} is locked for the creation of an array")
         return flock
@@ -299,20 +304,17 @@ class LocalAdapterMixin(SelfLoggerMixin, IArrayAdapter[Path, ArrayT]):
         except FileExistsError:
             raise DekerArrayError(f"File {main_filename.resolve()} already exists")
         except FileNotFoundError:
-            check_storage_directory(self.collection_path.parent)
-            raise DekerInstanceNotExistsError(f"{main_filename.parent} doesn't exist") from None
+            raise_not_found(main_filename.parent, self.collection_path.parent)
         try:
             os.symlink(main_filename, sym_filename)
         except FileNotFoundError:
             main_filename.unlink(missing_ok=True)
-            check_storage_directory(self.collection_path.parent)
-            raise DekerInstanceNotExistsError(f"{sym_filename.parent} doesn't exist") from None
+            raise_not_found(sym_filename.parent, self.collection_path.parent)
         missing = [path for path in (main_filename, sym_filename, *checked) if not os.path.lexists(path)]
         if missing:
             sym_filename.unlink(missing_ok=True)
             main_filename.unlink(missing_ok=True)
-            check_storage_directory(self.collection_path.parent)
-            raise DekerInstanceNotExistsError(f"{missing[0]} doesn't exist")
+            raise_not_found(missing[0], self.collection_path.parent)
 
     def _create_on_disk(
         self, array: ArrayT, *, timeout: int | SentinelType, token: AbstractToken, checked: tuple[Path, ...] = ()
