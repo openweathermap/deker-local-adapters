@@ -22,8 +22,9 @@ import threading
 import uuid
 
 from collections.abc import Callable, Generator
+from functools import partial, wraps
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any, Concatenate, ParamSpec, TypeVar
 
 from cantok import AbstractToken
 from deker.ABC.base_adapters import BaseCollectionAdapter
@@ -32,6 +33,7 @@ from deker.errors import (
     DekerCollectionAlreadyExistsError,
     DekerCollectionNotExistsError,
     DekerCriticalError,
+    DekerLockError,
     DekerTrashError,
 )
 from deker.locks import CollectionLock
@@ -39,10 +41,13 @@ from deker.tools import check_memory
 from deker.tools.decorators import check_ctx_state
 from deker.tools.path import check_storage_directory
 from deker_tools.cancel import check, mark_started
-from deker_tools.typings import SentinelType
+from deker_tools.typings import Sentinel, SentinelType, is_sentinel
 
 if TYPE_CHECKING:
     from deker.collection import Collection
+
+P = ParamSpec("P")
+R = TypeVar("R")
 
 
 def empty_trash_directory(trash: Path, *, background: bool, logger: logging.Logger) -> None:
@@ -129,6 +134,59 @@ def move_to_trash(path: Path, trash: Path, collections: Path) -> None:
         check_storage_directory(collections)
 
 
+def check_walk_error(collections: Path, error: OSError) -> None:  # noqa: ARG001  # the signature of os.walk onerror
+    """Skip a directory a walk of the storage cannot list, as ``os.walk`` does without ``onerror``.
+
+    The only code of the errors of the walks of the files of the collections. Unless the collections directory of the
+    storage is gone: that is critical, never an empty walk.
+
+    :param collections: the collections directory of the storage
+    :param error: the error of the listing, as ``os.walk`` gives it
+    """
+    check_storage_directory(collections)
+
+
+class CheckStorage:
+    """Check the directories of the storage at the entry of a method of a local adapter, before anything else.
+
+    The only check of the entries of the local adapters: the collections directory of the storage always, the trash too
+    for the deletions and the clearings. A missing one is critical: ``check_storage_directory`` logs and raises it. The
+    adapter gives the directories as ``collections_resource`` and ``trash_resource``. The decorated method keeps its
+    signature for type checkers.
+    """
+
+    def __init__(self, *, trash: bool = False) -> None:
+        """Keep what the check covers.
+
+        :param trash: check the trash of the storage too
+        """
+        self.trash = trash
+
+    def __call__(self, method: Callable[Concatenate[Any, P], R]) -> Callable[Concatenate[Any, P], R]:
+        """Decorate a method of a local adapter with the check of the storage.
+
+        :param method: method of a local adapter
+        :returns: the decorated method
+        """
+        trash = self.trash
+
+        @wraps(method)
+        def storage_checker(self: Any, *args: P.args, **kwargs: P.kwargs) -> R:
+            """Check the storage, then call the method.
+
+            :param self: the adapter
+            :param *args: arguments of the method
+            :param **kwargs: keyword arguments of the method
+            :returns: result of the method
+            """
+            check_storage_directory(self.collections_resource)
+            if trash:
+                check_storage_directory(self.trash_resource)
+            return method(self, *args, **kwargs)
+
+        return storage_checker
+
+
 class LocalCollectionAdapter(BaseCollectionAdapter[Path]):
     """Adapter of the collections of a local storage.
 
@@ -152,29 +210,40 @@ class LocalCollectionAdapter(BaseCollectionAdapter[Path]):
         self.trash_resource.mkdir(exist_ok=True)
 
     @CollectionLock()
-    def __write(self, collection: "Collection", *, timeout: int | SentinelType, token: AbstractToken) -> None:
+    def __write(
+        self,
+        collection: "Collection",
+        *,
+        timeout: int | SentinelType,
+        token: AbstractToken,
+        descriptor: int | SentinelType = Sentinel,
+    ) -> None:
         """Write the metadata file of the collection, holding the collection lock, unless it is written already.
 
-        The lock makes the directory of the collection and its metadata file, empty, when they are not there.
+        The lock makes the directory of the collection and its metadata file, empty, when they are not there. The file
+        is read and written through the descriptor the lock holds, never through the path: a deletion of the collection
+        while the lock is held moves the held file to the trash, and the creation writes it there (created, then
+        deleted), leaving alone the file another creator of the name may hold at the path by then.
 
         :param collection: Collection to be created
         :param timeout: seconds to wait for the lock of the collection as the call gave them; ``Sentinel`` -
           ``write_lock_timeout`` of the client. Read by the lock decorator of the method (``CollectionLock``), not by
           its body: the lock waits for another creation of the collection no longer than that
         :param token: token of the write operation, started already; read by the lock decorator while it waits
+        :param descriptor: descriptor of the metadata file the lock holds; given by the lock decorator
+          (``CollectionLock.get_result``), never by the caller
         :raises DekerCollectionAlreadyExistsError: if the metadata file is written: the collection exists
-        :raises DekerCriticalError: if the collections directory of the storage does not exist
+        :raises DekerLockError: if no descriptor is given (a guard: the lock decorator gives it)
         """
-        path = self.collections_resource / collection.name / (collection.name + self.file_ext)
-        try:
-            if path.stat().st_size:
-                raise DekerCollectionAlreadyExistsError(f"Collection {collection.name} already exists")
-            with open(path, mode="w") as f:
-                f.write(json.dumps(collection.as_dict))
-        except FileNotFoundError:
-            check_storage_directory(self.collections_resource)  # deleted under the lock: created, then deleted
+        if is_sentinel(descriptor):  # pragma: no cover  # guard: the lock decorator gives it
+            raise DekerLockError(f"Collection {collection.name} is not locked")
+        if os.fstat(descriptor).st_size:
+            raise DekerCollectionAlreadyExistsError(f"Collection {collection.name} already exists")
+        with open(descriptor, mode="w", closefd=False) as f:
+            f.write(json.dumps(collection.as_dict))
 
     @check_ctx_state
+    @CheckStorage()
     def create(self, collection: "Collection", *, timeout: int | SentinelType, token: AbstractToken) -> None:
         """Add collection to the storage: its directory and its metadata file, written under the collection lock.
 
@@ -189,6 +258,8 @@ class LocalCollectionAdapter(BaseCollectionAdapter[Path]):
         :raises DekerMemoryError: if one array of the collection would not fit the memory limit, unless the
           check is skipped by the client
         :raises DekerCollectionAlreadyExistsError: if a collection of the name exists
+        :raises DekerCriticalError: if the collections directory of the storage does not exist, checked at the entry
+          (``CheckStorage``): a loss under the lock comes after the creation
         """
         check(token)
         try:
@@ -203,6 +274,7 @@ class LocalCollectionAdapter(BaseCollectionAdapter[Path]):
             raise e
 
     @check_ctx_state
+    @CheckStorage()
     def read(self, name: str) -> dict:
         """Read collection metadata.
 
@@ -223,6 +295,7 @@ class LocalCollectionAdapter(BaseCollectionAdapter[Path]):
         raise DekerCollectionNotExistsError(f"{name} collection doesn't exist")
 
     @check_ctx_state
+    @CheckStorage(trash=True)
     def delete(self, collection: "Collection", *, background: bool, _empty_trash: bool, token: AbstractToken) -> None:
         """Move the directory of the collection to the trash in one rename, taking no lock; then empty the trash.
 
@@ -240,22 +313,23 @@ class LocalCollectionAdapter(BaseCollectionAdapter[Path]):
         if _empty_trash:
             self.empty_trash(background=background)
 
-    @staticmethod
-    def __remove_broken_symlinks(directory: Path) -> None:
+    def __remove_broken_symlinks(self, directory: Path) -> None:
         """Remove the symlinks under the directory that point to a missing file.
 
         A creator makes the file of an array before its symlink, so a symlink without its file is never an array being
         created: its file is moved away.
 
-        :param directory: a symlinks directory of the collection; a missing one has nothing to remove
+        :param directory: a symlinks directory of the collection; a missing one has nothing to remove, unless the
+          collections directory of the storage is gone: ``DekerCriticalError``
         """
-        for root, _, names in os.walk(directory):
+        for root, _, names in os.walk(directory, onerror=partial(check_walk_error, self.collections_resource)):
             for name in names:
                 symlink = Path(root) / name
                 if not symlink.exists():
                     symlink.unlink(missing_ok=True)
 
     @check_ctx_state
+    @CheckStorage(trash=True)
     def clear(self, collection: "Collection", *, background: bool, _empty_trash: bool, token: AbstractToken) -> None:
         """Move everything of the collection but its metadata file to the trash, taking no lock; then empty the trash.
 
@@ -302,6 +376,7 @@ class LocalCollectionAdapter(BaseCollectionAdapter[Path]):
         return Path(self.uri.path) / self.ctx.config.trash_directory
 
     @check_ctx_state
+    @CheckStorage(trash=True)
     def empty_trash(self, *, background: bool) -> None:
         """Remove everything from the trash of the storage.
 
@@ -311,6 +386,7 @@ class LocalCollectionAdapter(BaseCollectionAdapter[Path]):
         empty_trash_directory(self.trash_resource, background=background, logger=self.logger)
 
     @check_ctx_state
+    @CheckStorage()
     def is_deleted(self, collection: "Collection") -> bool:
         """Check if collection was deleted.
 
@@ -324,6 +400,7 @@ class LocalCollectionAdapter(BaseCollectionAdapter[Path]):
         return True
 
     @check_ctx_state
+    @CheckStorage()
     def __iter__(self) -> Generator[dict, None, None]:
         """Iterate over the metadata of the collections: every directory under the collections directory.
 

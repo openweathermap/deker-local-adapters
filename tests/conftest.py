@@ -11,6 +11,7 @@ from pathlib import Path
 from random import choices
 from string import ascii_letters
 from typing import Any
+from unittest.mock import call as mock_call
 from unittest.mock import patch
 
 import pytest
@@ -23,6 +24,8 @@ from deker.errors import DekerCriticalError, DekerInstanceNotExistsError
 from deker.uri import Uri
 
 from tests.parameters.uri import embedded_uri
+
+import deker_local_adapters.collection_adapter
 
 logging.basicConfig(level="ERROR")
 
@@ -88,6 +91,63 @@ def check_not_found(call: Callable[[], Any], missing: Missing, answer: Any) -> N
         else:
             assert call() == answer
             critical.assert_not_called()
+
+
+def entry_cases(methods: list[tuple[str, Callable[..., Any], bool]]) -> list:
+    """Cases of the check of the storage at the entry of the methods of an adapter.
+
+    Every method is called with the collections directory missing and with both directories in place; a method that
+    checks the trash too is called with the trash missing as well.
+
+    :param methods: ``(name, call, trash)`` of every method; ``call`` takes the adapter and the object of the test
+    :returns: the parameters ``call, trash, missing``
+    """
+    cases = []
+    for name, call, trash in methods:
+        for missing in ("collections", "trash", None) if trash else ("collections", None):
+            cases.append(pytest.param(call, trash, missing, id=f"{name}-{missing or 'storage in place'}"))
+    return cases
+
+
+def check_entry(call: Callable[[], Any], storage: Path, trash: bool, missing: str | None) -> None:
+    """Check that an adapter method checks the directories of the storage before it does anything else.
+
+    A missing directory is moved away before the call and back after it, whatever happens: the call raises
+    ``DekerCriticalError`` naming it, logged as critical once. With both directories in place the method checks the
+    collections directory (and the trash) first and goes on to its own work, whose answer is not checked here.
+
+    :param call: the call of the method
+    :param storage: the root of the storage
+    :param trash: the method checks the trash too
+    :param missing: ``"collections"``, ``"trash"`` or ``None``
+    """
+    collections = storage / "collections"
+    expected = [mock_call(collections), mock_call(storage / "trash")] if trash else [mock_call(collections)]
+    if missing is None:
+        with patch.object(
+            deker_local_adapters.collection_adapter,
+            "check_storage_directory",
+            wraps=deker_local_adapters.collection_adapter.check_storage_directory,
+        ) as checks:
+            try:
+                call()
+            except DekerCriticalError:
+                raise
+            except Exception:  # noqa: BLE001, S110  # the own work of the method may refuse: it is reached
+                pass
+        assert checks.call_args_list[: len(expected)] == expected
+        return
+    directory = storage / missing
+    away = storage / f"{missing}-away"
+    directory.rename(away)
+    try:
+        with patch.object(logging.getLogger("Deker"), "critical") as critical:
+            with pytest.raises(DekerCriticalError) as error:
+                call()
+        assert str(error.value) == MISSING.format(directory)
+        critical.assert_called_once_with(MISSING.format(directory))
+    finally:
+        away.rename(directory)
 
 
 @pytest.fixture

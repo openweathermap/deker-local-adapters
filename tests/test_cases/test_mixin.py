@@ -26,7 +26,7 @@ from deker.types.private.classes import Paths
 from deker_tools.typings import Sentinel
 from pytest_mock import MockerFixture
 
-from tests.conftest import Missing, check_not_found
+from tests.conftest import Missing, check_entry, check_not_found, entry_cases
 
 from deker_local_adapters import LocalArrayAdapter
 from deker_local_adapters.errors import DekerBrokenSymlinkError
@@ -1120,6 +1120,44 @@ class TestCreatorChecksItsFiles:
         assert str(error.value) == f"{directory} doesn't exist"
 
 
+MIXIN_METHODS = [
+    ("is_deleted", lambda adapter, array: adapter.is_deleted(array), False),
+    ("get_by_id", lambda adapter, array: adapter.get_by_id(array.id, array._collection, adapter, None), False),
+    (
+        "get_by_primary_attributes",
+        lambda adapter, array: adapter.get_by_primary_attributes(
+            {}, array._collection.array_schema, array._collection, adapter, None
+        ),
+        False,
+    ),
+    (
+        "get_id_by_primary_attributes",
+        lambda adapter, array: adapter.get_id_by_primary_attributes({}, array._collection.array_schema),
+        False,
+    ),
+    ("iteration", lambda adapter, array: list(adapter), False),
+    (
+        "delete",
+        lambda adapter, array: adapter.delete(array, background=False, _empty_trash=True, token=DefaultToken()),
+        True,
+    ),
+    ("empty_trash", lambda adapter, array: adapter.empty_trash(background=False), True),
+]
+
+
+class TestMixinChecksTheStorage:
+    """Every operation of the common part checks the collections directory of the storage first; the deletion and the
+    emptying of the trash check the trash too.
+    """
+
+    @pytest.mark.parametrize(("call", "trash", "missing"), entry_cases(MIXIN_METHODS))
+    def test_storage_is_checked_at_the_entry(
+        self, own_client: Client, array_schema: ArraySchema, tmp_path: Path, call, trash: bool, missing: str | None
+    ):
+        array = own_client.create_collection("own", array_schema).create()
+        check_entry(lambda: call(array._adapter, array), tmp_path / "storage", trash, missing)
+
+
 STORAGE_GONE = [pytest.param(True, id="collections gone"), pytest.param(False, id="file gone")]
 
 
@@ -1254,6 +1292,17 @@ class TestNotFoundTellsAMissingStorageFromAMissingFile:
         schema = SimpleNamespace(primary_attributes=(AttributeSchema(name="x", dtype=int, primary=True),))
         missing.take_away()
         check_not_found(lambda: adapter._symlink_by_primary_attributes({"x": 1}, schema), missing, None)
+
+    @pytest.mark.parametrize("storage_gone", STORAGE_GONE)
+    def test_data_directory_not_found_by_the_iteration(self, array: Array, storage_gone: bool):
+        """The walk of a data directory that is not found yields nothing; the loss of the collections directory of
+        the storage is critical.
+        """
+        adapter = array._adapter
+        missing = Missing(adapter.collection_path.parent, storage_gone)
+        os.rename(adapter.collection_path / adapter.data_dir, adapter.collection_path.parent.parent / "data-away")
+        missing.take_away()
+        check_not_found(lambda: list(adapter), missing, [])
 
     @pytest.mark.parametrize("storage_gone", STORAGE_GONE)
     def test_main_file_not_found_by_its_id(self, array: Array, storage_gone: bool):

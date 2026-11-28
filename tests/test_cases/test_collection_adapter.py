@@ -33,7 +33,7 @@ from deker_tools.cancel import TokenCancelledError
 from deker_tools.typings import Sentinel
 from pytest_mock import MockerFixture
 
-from tests.conftest import MISSING, Missing, check_not_found
+from tests.conftest import MISSING, Missing, check_entry, check_not_found, entry_cases
 from tests.parameters.common import random_string
 from tests.parameters.uri import embedded_uri
 
@@ -404,6 +404,68 @@ class TakeAwayUnderTheLock:
         return self.real(lock, *args, **kwargs)
 
 
+COLLECTION_METHODS = [
+    ("create", lambda adapter, collection: adapter.create(collection, timeout=Sentinel, token=DefaultToken()), False),
+    ("read", lambda adapter, collection: adapter.read(collection.name), False),
+    ("is_deleted", lambda adapter, collection: adapter.is_deleted(collection), False),
+    ("iteration", lambda adapter, collection: list(adapter), False),
+    (
+        "delete",
+        lambda adapter, collection: adapter.delete(
+            collection, background=False, _empty_trash=True, token=DefaultToken()
+        ),
+        True,
+    ),
+    (
+        "clear",
+        lambda adapter, collection: adapter.clear(
+            collection, background=False, _empty_trash=True, token=DefaultToken()
+        ),
+        True,
+    ),
+    ("empty_trash", lambda adapter, collection: adapter.empty_trash(background=False), True),
+]
+
+
+class TestCollectionAdapterChecksTheStorage:
+    """Every operation checks the collections directory of the storage first; the deletion, the clearing and the
+    emptying of the trash check the trash too.
+    """
+
+    @pytest.mark.parametrize(("call", "trash", "missing"), entry_cases(COLLECTION_METHODS))
+    def test_storage_is_checked_at_the_entry(
+        self, own_client: Client, array_schema: ArraySchema, tmp_path: Path, call, trash: bool, missing: str | None
+    ):
+        collection = own_client.create_collection("own", array_schema)
+        adapter = own_client._adapter
+        check_entry(lambda: call(adapter, collection), tmp_path / "storage", trash, missing)
+
+
+class TrashAndMakeAgainUnderTheLock:
+    """Stand for ``check_existing_lock`` of the collection lock: once the creator holds the json file of the
+    collection, the collection is deleted (one rename to the trash) and another creator makes it again and holds the
+    new json file, not written yet.
+
+    :param real: the real ``check_existing_lock``
+    :param trash: the trash of the storage
+    """
+
+    def __init__(self, real, trash: Path) -> None:
+        self.real = real
+        self.trash = trash
+        self.moved = trash / uuid4().hex
+        self.other: list[Flock] = []
+
+    def __call__(self, lock, func_args, func_kwargs) -> None:
+        self.real(lock, func_args, func_kwargs)
+        path = lock.get_path()
+        os.rename(path.parent, self.moved)
+        os.mkdir(path.parent)
+        other = Flock(path, create=True)
+        other.acquire()
+        self.other.append(other)
+
+
 class TestCollectionAdapterEdges:
     @staticmethod
     def collection_of(name: str, collection_adapter: LocalCollectionAdapter, client: Client, size: int) -> Collection:
@@ -434,6 +496,50 @@ class TestCollectionAdapterEdges:
         finally:
             first.delete()
 
+    @pytest.mark.parametrize("deleted", [True, False], ids=["deleted-and-made-again-under-the-lock", "alone"])
+    def test_creator_writes_the_json_file_it_holds(self, own_client: Client, mocker: MockerFixture, deleted: bool):
+        """The collection of a creator is deleted and made again by another creator while the first one holds its
+        lock: the first creator writes the file it holds, in the trash, and the other creator is not disturbed: its
+        file stays empty under its lock, and its schema is the one written on the disk.
+        """
+        adapter = own_client._adapter
+        first = self.collection_of("own", adapter, own_client, 2)
+        second = self.collection_of("own", adapter, own_client, 3)
+        path = adapter.collections_resource / "own" / "own.json"
+        race = TrashAndMakeAgainUnderTheLock(CollectionLock.check_existing_lock, adapter.trash_resource)
+        if deleted:
+            mocker.patch.object(CollectionLock, "check_existing_lock", autospec=True, side_effect=race)
+        assert adapter.create(first, timeout=Sentinel, token=DefaultToken()) is None
+        if deleted:
+            try:
+                assert path.read_text() == ""  # the file of the other creator is not touched
+                assert json.loads((race.moved / "own.json").read_text()) == json.loads(json.dumps(first.as_dict))
+            finally:
+                race.other[0].release()
+            mocker.stopall()
+            assert adapter.create(second, timeout=Sentinel, token=DefaultToken()) is None
+            assert adapter.read("own") == json.loads(json.dumps(second.as_dict))
+            adapter.empty_trash(background=False)
+        else:
+            assert race.other == []
+            assert adapter.read("own") == json.loads(json.dumps(first.as_dict))
+        assert list(adapter.trash_resource.iterdir()) == []
+
+    @pytest.mark.parametrize(
+        "storage_gone", [pytest.param(True, id="collections gone"), pytest.param(False, id="directory gone")]
+    )
+    def test_symlinks_directory_not_found_by_the_removal_of_the_broken_symlinks(
+        self, own_client: Client, storage_gone: bool
+    ):
+        """The walk of a symlinks directory that is not found removes nothing; the loss of the collections directory
+        of the storage is critical.
+        """
+        adapter = own_client._adapter
+        missing = Missing(adapter.collections_resource, storage_gone)
+        missing.take_away()
+        directory = adapter.collections_resource / "own" / own_client._Client__ctx.config.array_symlinks_directory
+        check_not_found(lambda: adapter._LocalCollectionAdapter__remove_broken_symlinks(directory), missing, None)
+
     def test_empty_collection_file_is_written(
         self, collection_adapter: LocalCollectionAdapter, client: Client, name: str
     ):
@@ -454,19 +560,19 @@ class TestCollectionAdapterEdges:
     def test_directory_gone_once_the_lock_is_taken(
         self, own_client: Client, array_schema: ArraySchema, tmp_path: Path, mocker: MockerFixture, storage_gone: bool
     ):
-        """The deletion comes after the creation: the creation returns, the collection does not exist; the loss of the
-        collections directory is critical.
+        """The deletion of the collection, or the loss of the collections directory, comes after the creation: the
+        storage is checked at the entry of the creation, before the lock, so the creation returns and writes the file it
+        holds, wherever it is now; the next operation finds what is lost.
         """
         adapter = own_client._adapter
         directory = adapter.collections_resource if storage_gone else adapter.collections_resource / "own"
         taker = TakeAwayUnderTheLock(CollectionLock.get_result, directory, tmp_path / "away")
         mocker.patch.object(CollectionLock, "get_result", autospec=True, side_effect=taker)
         collection = self.collection_of("own", adapter, own_client, 2)
-        create = partial(adapter.create, collection, timeout=Sentinel, token=DefaultToken())
-        check_not_found(create, Missing(adapter.collections_resource, storage_gone), None)
-        if not storage_gone:
-            assert not directory.exists()
-            assert (tmp_path / "away" / "own.json").read_text() == ""  # held, never written
+        assert adapter.create(collection, timeout=Sentinel, token=DefaultToken()) is None
+        assert not directory.exists()
+        held = tmp_path / "away" / "own" / "own.json" if storage_gone else tmp_path / "away" / "own.json"
+        assert json.loads(held.read_text()) == json.loads(json.dumps(collection.as_dict))
 
     def test_empty_collection_file_is_no_collection(self, collection_adapter: LocalCollectionAdapter, name: str):
         """The json file of a collection being created is empty: the collection does not exist yet."""

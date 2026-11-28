@@ -32,7 +32,7 @@ from deker_tools.cancel import TokenCancelledError, cancellation_scope, read_tok
 from deker_tools.typings import Sentinel
 from pytest_mock import MockerFixture
 
-from tests.conftest import Missing, check_not_found
+from tests.conftest import Missing, check_entry, check_not_found, entry_cases
 from tests.parameters.index_exp_params import valid_index_exp_params
 from tests.test_cases.test_mixin import (
     AFTER_CHECK,
@@ -1005,7 +1005,7 @@ class TestCreatorOfAnArrayOfAVArray:
     def test_symlink_of_the_varray_is_found_by_its_json_file(self, created_varray: VArray):
         """Guard against a false rollback: the path is built the way the VArray built it, from the json file."""
         array = inner_array(created_varray)
-        assert array._adapter._varray_symlink(array) == created_paths(created_varray)[1]
+        assert array._adapter._varray_symlink(array, array._vid) == created_paths(created_varray)[1]
 
     def test_created_array_passes_the_check(self, created_varray: VArray, mocker):
         """Guard against a false rollback: an Array of a living VArray is created and kept."""
@@ -1031,6 +1031,53 @@ class TestCreatorOfAnArrayOfAVArray:
             assert not created_paths(array)[0].exists()
         finally:
             trash.put_back(varray_file)
+
+
+ARRAY_METHODS = [
+    ("create", lambda adapter, array: adapter.create(array, timeout=Sentinel, token=DefaultToken()), False),
+    (
+        "read_data",
+        lambda adapter, array: adapter.read_data(array, np.index_exp[:], timeout=Sentinel, token=DefaultToken()),
+        False,
+    ),
+    ("read_meta", lambda adapter, array: adapter.read_meta(array), False),
+    (
+        "update",
+        lambda adapter, array: adapter.update(
+            array, np.index_exp[:], np.zeros(array.shape), timeout=Sentinel, token=DefaultToken()
+        ),
+        False,
+    ),
+    (
+        "update_meta_custom_attributes",
+        lambda adapter, array: adapter.update_meta_custom_attributes(array, {}, timeout=Sentinel, token=DefaultToken()),
+        False,
+    ),
+    ("iteration of a VArray", lambda adapter, array: list(adapter._adapter_iter(str(uuid4()))), False),
+    (
+        "clear",
+        lambda adapter, array: adapter.clear(array, np.index_exp[:], timeout=Sentinel, token=DefaultToken()),
+        True,
+    ),
+    (
+        "delete_all_by_vid",
+        lambda adapter, array: adapter.delete_all_by_vid(str(uuid4()), array._collection, token=DefaultToken()),
+        True,
+    ),
+]
+
+
+class TestArrayAdapterChecksTheStorage:
+    """Every operation checks the collections directory of the storage first; the clearing and the deletion of the
+    Arrays of a VArray check the trash too.
+    """
+
+    @pytest.mark.parametrize(("call", "trash", "missing"), entry_cases(ARRAY_METHODS))
+    def test_storage_is_checked_at_the_entry(
+        self, own_client: Client, array_schema: ArraySchema, tmp_path: Path, call, trash: bool, missing: str | None
+    ):
+        array = own_client.create_collection("own", array_schema).create()
+        check_entry(lambda: call(array._adapter, array), tmp_path / "storage", trash, missing)
 
 
 STORAGE_GONE = [pytest.param(True, id="collections gone"), pytest.param(False, id="file gone")]
@@ -1099,8 +1146,18 @@ class TestNotFoundTellsAMissingStorageFromAMissingFile:
         vid = str(uuid4())
         array_of_a_varray = type("ArrayOfAVArray", (), {"_vid": vid})()
         check_not_found(
-            lambda: adapter._varray_symlink(array_of_a_varray), missing, f"VArray with id={vid} doesn't exist"
+            lambda: adapter._varray_symlink(array_of_a_varray, vid), missing, f"VArray with id={vid} doesn't exist"
         )
+
+    @pytest.mark.parametrize("storage_gone", STORAGE_GONE)
+    def test_symlinks_directory_of_a_varray_not_found_by_the_iteration(self, array: Array, storage_gone: bool):
+        """The walk of the symlinks of the Arrays of a VArray that has none yields nothing; the loss of the collections
+        directory of the storage is critical.
+        """
+        adapter = array._adapter
+        missing = Missing(adapter.collection_path.parent, storage_gone)
+        missing.take_away()
+        check_not_found(lambda: list(adapter._adapter_iter(str(uuid4()))), missing, [])
 
     @pytest.mark.parametrize("storage_gone", STORAGE_GONE)
     def test_symlink_of_an_array_of_a_varray_not_found(self, array: Array, storage_gone: bool):

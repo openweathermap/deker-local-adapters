@@ -35,6 +35,7 @@ from deker_tools.cancel import check, mark_started
 from deker_tools.typings import SentinelType
 from numpy import ndarray
 
+from deker_local_adapters.collection_adapter import CheckStorage
 from deker_local_adapters.mixin import LocalAdapterMixin
 
 
@@ -68,6 +69,7 @@ class LocalVArrayAdapter(LocalAdapterMixin[VArray], BaseVArrayAdapter[Path]):
         super().__init__(collection_path, ctx, executor, storage_adapter)
 
     @check_ctx_state
+    @CheckStorage()
     def read_data(
         self, array: "VArray", bounds: Slice, *, timeout: int | SentinelType, token: AbstractToken
     ) -> Numeric | ndarray:
@@ -84,6 +86,7 @@ class LocalVArrayAdapter(LocalAdapterMixin[VArray], BaseVArrayAdapter[Path]):
         raise NotImplementedError
 
     @check_ctx_state
+    @CheckStorage()
     def update(
         self, array: "VArray", bounds: Slice, data: Data, *, timeout: int | SentinelType, token: AbstractToken
     ) -> None:
@@ -100,6 +103,7 @@ class LocalVArrayAdapter(LocalAdapterMixin[VArray], BaseVArrayAdapter[Path]):
         raise NotImplementedError
 
     @check_ctx_state
+    @CheckStorage(trash=True)
     def clear(self, array: "VArray", bounds: Slice, *, timeout: int | SentinelType, token: AbstractToken) -> None:
         """Not implemented: a VArray holds no data, a VSubset clears its Arrays.
 
@@ -113,6 +117,7 @@ class LocalVArrayAdapter(LocalAdapterMixin[VArray], BaseVArrayAdapter[Path]):
         raise NotImplementedError
 
     @check_ctx_state
+    @CheckStorage()
     def create(self, array: VArray, *, timeout: int | SentinelType, token: AbstractToken) -> VArray:
         """Create a new virtual array on disk storage.
 
@@ -138,7 +143,16 @@ class LocalVArrayAdapter(LocalAdapterMixin[VArray], BaseVArrayAdapter[Path]):
         with open(main_filename, "x", encoding="utf-8") as f:
             f.write(array._create_meta())
 
+    def _get_symlink_to_file(self, array: VArray) -> Path:
+        """Get the path of the symlink of the VArray.
+
+        :param array: VArray instance
+        :returns: path of the symlink
+        """
+        return get_paths(array, self.collection_path).symlink / (array.id + self.file_ext)
+
     @check_ctx_state
+    @CheckStorage(trash=True)
     def delete(self, array: VArray, *, background: bool, _empty_trash: bool, token: AbstractToken) -> None:
         """Move the symlink of the VArray to the trash, taking no lock; then empty the trash if asked.
 
@@ -152,11 +166,12 @@ class LocalVArrayAdapter(LocalAdapterMixin[VArray], BaseVArrayAdapter[Path]):
         """
         check(token)
         mark_started(token)
-        self._move_to_trash(get_paths(array, self.collection_path).symlink / (array.id + self.file_ext))
+        self._move_to_trash(self._get_symlink_to_file(array))
         if _empty_trash:
             self.empty_trash(background=background)
 
     @check_ctx_state
+    @CheckStorage(trash=True)
     def delete_main_file(self, array: VArray, *, background: bool, _empty_trash: bool) -> None:
         """Move the json file of the VArray to the trash, the last step of its deletion; then empty the trash if asked.
 
@@ -169,6 +184,7 @@ class LocalVArrayAdapter(LocalAdapterMixin[VArray], BaseVArrayAdapter[Path]):
             self.empty_trash(background=background)
 
     @check_ctx_state
+    @CheckStorage()
     def read_meta(self, array: VArray | Path) -> ArrayMeta:
         """Read VArray metadata from its json file.
 
@@ -190,6 +206,7 @@ class LocalVArrayAdapter(LocalAdapterMixin[VArray], BaseVArrayAdapter[Path]):
             raise DekerArrayError(f"VArray metadata cannot be read from {filename}: {e}")
 
     @check_ctx_state
+    @CheckStorage()
     @UpdateMetaAttributeLock()
     def update_meta_custom_attributes(
         self, array: VArray, attributes: dict, *, timeout: int | SentinelType, token: AbstractToken
@@ -198,7 +215,9 @@ class LocalVArrayAdapter(LocalAdapterMixin[VArray], BaseVArrayAdapter[Path]):
 
         The new metadata is written to a temporary file next to the json file and moved over it in one step,
         so a reader never meets a half-written file. The lock is on the file, not on its directory: the update
-        does not wait for the creation of the Arrays of the VArray.
+        does not wait for the creation of the Arrays of the VArray. The deletion of the VArray takes no lock: one that
+        comes meanwhile is found by the missing directory of the temporary file, or by the missing symlink of the
+        VArray once the file is replaced; the replaced file then follows the VArray to the trash.
 
         :param array: VArray instance
         :param attributes: new custom attributes
@@ -207,7 +226,7 @@ class LocalVArrayAdapter(LocalAdapterMixin[VArray], BaseVArrayAdapter[Path]):
           not by its body: the lock waits for the file no longer than that
         :param token: token of the write operation
         :raises DekerLockError: if the file is not released within the write lock timeout
-        :raises DekerInstanceNotExistsError: if the file or its directory is gone
+        :raises DekerInstanceNotExistsError: if the file or its directory is gone, or the VArray is deleted meanwhile
         """
         check(token)
         filename = self._get_main_path_to_file(array)
@@ -226,9 +245,16 @@ class LocalVArrayAdapter(LocalAdapterMixin[VArray], BaseVArrayAdapter[Path]):
                 with open(temporary, "w", encoding="utf-8") as f:
                     f.write(json_meta)
                 os.replace(temporary, filename)
+            except FileNotFoundError:
+                temporary.unlink(missing_ok=True)
+                check_storage_directory(self.collection_path.parent)
+                raise DekerInstanceNotExistsError(f"{filename} doesn't exist") from None  # deleted meanwhile
             except BaseException:
                 temporary.unlink(missing_ok=True)
                 raise
+            if not os.path.lexists(self._get_symlink_to_file(array)):
+                self._move_to_trash(filename)  # deleted meanwhile: the replaced file follows the VArray to the trash
+                raise DekerInstanceNotExistsError(f"{filename} doesn't exist")
             array.custom_attributes = attributes
         except Exception as e:
             self.logger.exception(e)

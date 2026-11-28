@@ -14,14 +14,16 @@ from deker.arrays import VArray
 from deker.client import Client
 from deker.collection import Collection
 from deker.errors import DekerArrayError, DekerInstanceNotExistsError, DekerValidationError
-from deker.schemas import VArraySchema
+from deker.schemas import AttributeSchema, DimensionSchema, VArraySchema
 from deker.tools import get_paths
 from deker_tools.cancel import TokenCancelledError
 from deker_tools.path import is_empty
 from deker_tools.typings import Sentinel
 from pytest_mock import MockerFixture
 
-from tests.conftest import Missing, check_not_found
+from tests.conftest import Missing, check_entry, check_not_found, entry_cases
+
+import deker_local_adapters.varray_adapter
 
 from deker_local_adapters import LocalVArrayAdapter
 from deker_local_adapters.storage_adapters.hdf5.hdf5_storage_adapter import HDF5StorageAdapter
@@ -77,6 +79,71 @@ class FailingWriteOpen:
             f.close()
             raise OSError("disk is full")
         return f
+
+
+class DeletedOnTheCall:
+    """Stand for the ``json`` or the ``os`` module of the VArray adapter: the first call of one of its functions
+    deletes the VArray, as a deletion that comes meanwhile does, then the real function runs; everything else is the
+    module's own.
+
+    :param module: the real module
+    :param function: name of the function
+    :param varray: another object of the VArray, which deletes it
+    """
+
+    def __init__(self, module, function: str, varray: VArray) -> None:
+        self.module = module
+        self.function = function
+        self.varray = varray
+        self.deleted = False
+
+    def call(self, *args, **kwargs):
+        if not self.deleted:
+            self.deleted = True
+            self.varray.delete()
+        return getattr(self.module, self.function)(*args, **kwargs)
+
+    def __getattr__(self, name: str):
+        return self.call if name == self.function else getattr(self.module, name)
+
+
+class FailOnTheSecondOpen:
+    """Stand for ``open`` of the VArray adapter: the first call (the read of the json file) opens, the second one (the
+    temporary file) does not find its directory.
+
+    :param missing: what the second call meets
+    """
+
+    def __init__(self, missing: Missing) -> None:
+        self.missing = missing
+        self.calls = 0
+
+    def __call__(self, file, *args, **kwargs):
+        self.calls += 1
+        if self.calls == 2:
+            return self.missing(file)
+        return open(file, *args, **kwargs)
+
+
+class SymlinkGoneAfterTheReplace:
+    """Stand for the ``os`` module of the VArray adapter: once the json file is replaced, the symlink of the VArray is
+    gone, as the deletion of the VArray does meanwhile, and the collections directory too if asked.
+
+    :param symlink: the symlink of the VArray
+    :param missing: what the update meets after the replace
+    """
+
+    def __init__(self, symlink: Path, missing: Missing) -> None:
+        self.symlink = symlink
+        self.missing = missing
+
+    def replace(self, source, target) -> None:
+        os.replace(source, target)
+        self.symlink.unlink()
+        self.missing.take_away()
+
+    def __getattr__(self, name: str):
+        return getattr(os, name)
 
 
 class TestVArrayAdapterMethods:
@@ -504,6 +571,115 @@ class TestVArrayAdapterOfAFileGone:
             (tmp_path / file.name).rename(file)
 
 
+class TestUpdateOfTheAttributesMeetsTheDeletion:
+    """The deletion of a VArray takes no lock: it may come while its custom attributes are updated. The update then
+    tells that the VArray does not exist and leaves no json file of it behind.
+    """
+
+    SCHEMA = VArraySchema(
+        dimensions=[DimensionSchema(name="x", size=4)],
+        dtype=float,
+        vgrid=(2,),
+        attributes=[
+            AttributeSchema(name="k", dtype=int, primary=True),
+            AttributeSchema(name="c", dtype=int, primary=False),
+        ],
+    )
+
+    @pytest.mark.parametrize(
+        ("module", "function"),
+        [
+            pytest.param("json", "loads", id="deleted-after-the-read"),
+            pytest.param("os", "replace", id="deleted-before-the-replace"),
+            pytest.param(None, None, id="not-deleted"),
+        ],
+    )
+    def test_update_meets_the_deletion(
+        self, own_client: Client, mocker: MockerFixture, module: str | None, function: str | None
+    ):
+        collection = own_client.create_collection("own", self.SCHEMA)
+        varray = collection.create(primary_attributes={"k": 1}, custom_attributes={"c": 0})
+        varray[:].update([1.0, 2.0, 3.0, 4.0])
+        filename = varray._adapter._get_main_path_to_file(varray)
+        trash = own_client._adapter.trash_resource
+        if module is not None:
+            other = collection.filter({"id": varray.id}).last()
+            real = getattr(deker_local_adapters.varray_adapter, module)
+            shim = DeletedOnTheCall(real, function, other)
+            mocker.patch.object(deker_local_adapters.varray_adapter, module, shim)
+            with pytest.raises(DekerInstanceNotExistsError) as error:
+                varray.update_custom_attributes({"c": 5})
+            assert str(error.value) == f"{filename} doesn't exist"
+            assert shim.deleted
+            assert varray.custom_attributes == {"c": 0}
+            mocker.stopall()
+            files = sorted(
+                str(path.relative_to(collection.path)) for path in collection.path.rglob("*") if path.is_file()
+            )
+            assert files == ["own.json"]  # no json file of the VArray comes back, no temporary file is left
+            assert collection.varrays.filter({"id": varray.id}).last() is None
+            assert collection.varrays.filter({"k": 1}).last() is None
+        else:
+            varray.update_custom_attributes({"c": 5})
+            assert varray.custom_attributes == {"c": 5}
+            assert collection.varrays.filter({"id": varray.id}).last().custom_attributes == {"c": 5}
+            assert collection.varrays.filter({"k": 1}).last().id == varray.id
+            assert json.loads(filename.read_text())["custom_attributes"] == {"c": 5}
+        own_client.empty_trash()
+        assert list(trash.iterdir()) == []
+
+
+VARRAY_METHODS = [
+    ("create", lambda adapter, varray: adapter.create(varray, timeout=Sentinel, token=DefaultToken()), False),
+    (
+        "read_data",
+        lambda adapter, varray: adapter.read_data(varray, np.index_exp[:], timeout=Sentinel, token=DefaultToken()),
+        False,
+    ),
+    (
+        "update",
+        lambda adapter, varray: adapter.update(varray, np.index_exp[:], 1.0, timeout=Sentinel, token=DefaultToken()),
+        False,
+    ),
+    ("read_meta", lambda adapter, varray: adapter.read_meta(varray), False),
+    (
+        "update_meta_custom_attributes",
+        lambda adapter, varray: adapter.update_meta_custom_attributes(
+            varray, {}, timeout=Sentinel, token=DefaultToken()
+        ),
+        False,
+    ),
+    (
+        "clear",
+        lambda adapter, varray: adapter.clear(varray, np.index_exp[:], timeout=Sentinel, token=DefaultToken()),
+        True,
+    ),
+    (
+        "delete",
+        lambda adapter, varray: adapter.delete(varray, background=False, _empty_trash=True, token=DefaultToken()),
+        True,
+    ),
+    (
+        "delete_main_file",
+        lambda adapter, varray: adapter.delete_main_file(varray, background=False, _empty_trash=True),
+        True,
+    ),
+]
+
+
+class TestVArrayAdapterChecksTheStorage:
+    """Every operation checks the collections directory of the storage first; the clearing and the deletions check
+    the trash too.
+    """
+
+    @pytest.mark.parametrize(("call", "trash", "missing"), entry_cases(VARRAY_METHODS))
+    def test_storage_is_checked_at_the_entry(
+        self, own_client: Client, varray_schema: VArraySchema, tmp_path: Path, call, trash: bool, missing: str | None
+    ):
+        varray = own_client.create_collection("own", varray_schema).create()
+        check_entry(lambda: call(varray._adapter, varray), tmp_path / "storage", trash, missing)
+
+
 STORAGE_GONE = [pytest.param(True, id="collections gone"), pytest.param(False, id="file gone")]
 
 
@@ -543,3 +719,46 @@ class TestNotFoundTellsAMissingStorageFromAMissingFile:
             missing,
             f"{filename} doesn't exist",
         )
+
+    @pytest.mark.parametrize("storage_gone", STORAGE_GONE)
+    def test_directory_of_the_temporary_file_not_found_by_the_update(
+        self, varray: VArray, storage_gone: bool, mocker: MockerFixture
+    ):
+        """The json file is read, then its directory is gone: the VArray is deleted, or the storage is lost."""
+        adapter = varray._adapter
+        missing = Missing(adapter.collection_path.parent, storage_gone)
+        filename = adapter._get_main_path_to_file(varray)
+        opening = FailOnTheSecondOpen(missing)
+        mocker.patch("deker_local_adapters.varray_adapter.open", create=True, side_effect=opening)
+        check_not_found(
+            lambda: adapter.update_meta_custom_attributes(varray, {}, timeout=Sentinel, token=DefaultToken()),
+            missing,
+            f"{filename} doesn't exist",
+        )
+        assert opening.calls == 2
+        assert not filename.with_name(filename.name + ".tmp").exists()
+
+    @pytest.mark.parametrize("storage_gone", STORAGE_GONE)
+    def test_symlink_not_found_after_the_replace_by_the_update(
+        self, own_client: Client, varray: VArray, storage_gone: bool, mocker: MockerFixture
+    ):
+        """The VArray is deleted while its json file is replaced: the file goes to the trash after it, the update tells
+        that the VArray does not exist; the loss of the storage is critical.
+        """
+        adapter = varray._adapter
+        missing = Missing(adapter.collection_path.parent, storage_gone)
+        filename = adapter._get_main_path_to_file(varray)
+        symlink = get_paths(varray, adapter.collection_path).symlink / (varray.id + adapter.file_ext)
+        mocker.patch.object(deker_local_adapters.varray_adapter, "os", SymlinkGoneAfterTheReplace(symlink, missing))
+        check_not_found(
+            lambda: adapter.update_meta_custom_attributes(varray, {}, timeout=Sentinel, token=DefaultToken()),
+            missing,
+            f"{filename} doesn't exist",
+        )
+        trash = own_client._adapter.trash_resource
+        if not storage_gone:
+            assert not filename.exists()
+            (moved,) = trash.iterdir()
+            assert json.loads(moved.read_text())["id"] == varray.id
+            own_client.empty_trash()
+        assert list(trash.iterdir()) == []

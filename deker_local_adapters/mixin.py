@@ -19,6 +19,7 @@ import os
 
 from abc import abstractmethod
 from collections.abc import Generator
+from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Optional, cast
 
@@ -38,7 +39,12 @@ from deker_tools.cancel import check, mark_started, resolve_timeout
 from deker_tools.path import is_empty
 from deker_tools.typings import SentinelType
 
-from deker_local_adapters.collection_adapter import empty_trash_directory, move_to_trash
+from deker_local_adapters.collection_adapter import (
+    CheckStorage,
+    check_walk_error,
+    empty_trash_directory,
+    move_to_trash,
+)
 from deker_local_adapters.errors import DekerBrokenSymlinkError
 
 if TYPE_CHECKING:
@@ -94,6 +100,11 @@ class LocalAdapterMixin(SelfLoggerMixin, IArrayAdapter[Path, ArrayT]):
                 raise
 
     @property
+    def collections_resource(self) -> Path:
+        """Return a path to the directory with collections of the storage, the parent of the collection."""
+        return self.collection_path.parent
+
+    @property
     def trash_resource(self) -> Path:
         """Return a path to the trash of the storage, next to the directory with collections."""
         return Path(self.uri.path) / self.ctx.config.trash_directory
@@ -124,6 +135,7 @@ class LocalAdapterMixin(SelfLoggerMixin, IArrayAdapter[Path, ArrayT]):
             self._move_to_trash(file)
 
     @check_ctx_state
+    @CheckStorage(trash=True)
     def delete(self, array: ArrayT, *, background: bool, _empty_trash: bool, token: AbstractToken) -> None:
         """Move the main file of the array, then its symlink, to the trash, taking no lock; then empty the trash.
 
@@ -149,6 +161,7 @@ class LocalAdapterMixin(SelfLoggerMixin, IArrayAdapter[Path, ArrayT]):
             self.empty_trash(background=background)
 
     @check_ctx_state
+    @CheckStorage(trash=True)
     def empty_trash(self, *, background: bool) -> None:
         """Remove everything from the trash of the storage.
 
@@ -157,6 +170,7 @@ class LocalAdapterMixin(SelfLoggerMixin, IArrayAdapter[Path, ArrayT]):
         """
         empty_trash_directory(self.trash_resource, background=background, logger=self.logger)
 
+    @CheckStorage()
     def is_deleted(self, array: ArrayT) -> bool:
         """Check if the array was deleted.
 
@@ -385,6 +399,7 @@ class LocalAdapterMixin(SelfLoggerMixin, IArrayAdapter[Path, ArrayT]):
             self.logger.debug("nothing was filtered")
         return None
 
+    @CheckStorage()
     def get_by_primary_attributes(
         self,
         primary_attributes: dict,
@@ -409,6 +424,7 @@ class LocalAdapterMixin(SelfLoggerMixin, IArrayAdapter[Path, ArrayT]):
             return None
         return self._init_array(path, collection, array_adapter, varray_adapter)
 
+    @CheckStorage()
     def get_id_by_primary_attributes(self, primary_attributes: dict, schema: "BaseArraysSchema") -> str | None:
         """Find the id of the array with the primary attributes: the name of its symlink, without reading the file.
 
@@ -423,6 +439,7 @@ class LocalAdapterMixin(SelfLoggerMixin, IArrayAdapter[Path, ArrayT]):
             return None
         return path.name.removesuffix(self.file_ext)
 
+    @CheckStorage()
     def get_by_id(
         self,
         id_: str,
@@ -452,13 +469,15 @@ class LocalAdapterMixin(SelfLoggerMixin, IArrayAdapter[Path, ArrayT]):
         check_storage_directory(self.collection_path.parent)
         return None
 
+    @CheckStorage()
     def __iter__(self) -> Generator[ArrayMeta, None, None]:
         """Iterate over all the arrays or varrays in collection, walking its data directory.
 
-        :yields: the metadata of every main file; a file gone since its directory was listed is skipped
+        :yields: the metadata of every main file; a file gone since its directory was listed is skipped; nothing if
+          the data directory is gone, unless the collections directory of the storage is gone: ``DekerCriticalError``
         """
         root_path = self.collection_path / self.data_dir
-        for root, _, files in os.walk(root_path):
+        for root, _, files in os.walk(root_path, onerror=partial(check_walk_error, self.collection_path.parent)):
             for file in files:
                 if not file.endswith(self.file_ext):
                     continue

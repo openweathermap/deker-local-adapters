@@ -18,8 +18,9 @@ import json
 import os
 
 from collections.abc import Generator
+from functools import partial
 from pathlib import Path
-from typing import TYPE_CHECKING, Optional, cast
+from typing import TYPE_CHECKING, Optional
 
 from cantok import AbstractToken
 from deker.ABC.base_adapters import BaseArrayAdapter
@@ -37,6 +38,7 @@ from deker_tools.cancel import check, mark_started
 from deker_tools.typings import SentinelType
 from numpy import ndarray
 
+from deker_local_adapters.collection_adapter import CheckStorage, check_walk_error
 from deker_local_adapters.mixin import LocalAdapterMixin
 
 if TYPE_CHECKING:
@@ -45,7 +47,6 @@ if TYPE_CHECKING:
     from deker.ABC import BaseStorageAdapter
     from deker.ABC.base_collection import BaseCollectionOptions
     from deker.collection import Collection
-    from deker.schemas import VArraySchema
 
 
 class LocalArrayAdapter(LocalAdapterMixin[Array], BaseArrayAdapter[Path]):
@@ -107,14 +108,15 @@ class LocalArrayAdapter(LocalAdapterMixin[Array], BaseArrayAdapter[Path]):
             check_storage_directory(self.collection_path.parent)
             return None
 
-    def _varray_symlink(self, array: Array) -> Path:
+    def _varray_symlink(self, array: Array, vid: str) -> Path:
         """Find the symlink of the VArray of an Array by the primary attributes in the json file of the VArray.
 
         :param array: Array of a VArray
+        :param vid: id of the VArray of the Array
         :returns: path of the symlink of the VArray
         :raises DekerInstanceNotExistsError: if the json file of the VArray does not exist
+        :raises DekerArrayError: if the collection of the Array has no VArrays (a guard)
         """
-        vid = cast("str", array._vid)
         directory = get_main_path(vid, self.collection_path / self.ctx.config.varray_data_directory)
         try:
             with open(directory / f"{vid}.json", encoding="utf-8") as f:
@@ -122,7 +124,9 @@ class LocalArrayAdapter(LocalAdapterMixin[Array], BaseArrayAdapter[Path]):
         except FileNotFoundError:
             check_storage_directory(self.collection_path.parent)
             raise DekerInstanceNotExistsError(f"VArray with id={vid} doesn't exist") from None
-        schema = cast("VArraySchema", array._collection.varray_schema)
+        schema = array._collection.varray_schema
+        if schema is None:  # pragma: no cover  # guard: an Array with a VArray is in a collection of VArrays
+            raise DekerArrayError(f"Collection {array._collection.name} has no VArrays")
         primary_attributes, _ = make_ordered_dict(
             meta["primary_attributes"], meta["custom_attributes"], schema.attributes or ()
         )
@@ -130,6 +134,7 @@ class LocalArrayAdapter(LocalAdapterMixin[Array], BaseArrayAdapter[Path]):
         return get_symlink_path(symlinks, schema.primary_attributes, primary_attributes) / f"{vid}.json"
 
     @check_ctx_state
+    @CheckStorage()
     def create(self, array: Array, *, timeout: int | SentinelType, token: AbstractToken) -> Array:
         """Create a new array on disk storage.
 
@@ -146,7 +151,8 @@ class LocalArrayAdapter(LocalAdapterMixin[Array], BaseArrayAdapter[Path]):
         """
         check(token)
         # an Array of a VArray is created only while the VArray exists, its symlink is checked after the creation
-        checked = (self._varray_symlink(array),) if array._vid else ()
+        vid = array._vid
+        checked = (self._varray_symlink(array, vid),) if vid else ()
         return self._create_on_disk(array, timeout=timeout, token=token, checked=checked)
 
     def _create_main_file(self, array: Array, main_filename: Path) -> None:
@@ -159,6 +165,7 @@ class LocalArrayAdapter(LocalAdapterMixin[Array], BaseArrayAdapter[Path]):
         self.storage_adapter.create(main_filename, array.shape, array._create_meta())
 
     @check_ctx_state
+    @CheckStorage()
     @ReadArrayLock()
     def read_data(
         self, array: Array, bounds: Slice, *, timeout: int | SentinelType, token: AbstractToken
@@ -188,6 +195,7 @@ class LocalArrayAdapter(LocalAdapterMixin[Array], BaseArrayAdapter[Path]):
         return data
 
     @check_ctx_state
+    @CheckStorage()
     @ReadArrayLock()
     def read_meta(self, array: Array | Path) -> ArrayMeta:
         """Read array metadata, holding its file shared.
@@ -207,6 +215,7 @@ class LocalArrayAdapter(LocalAdapterMixin[Array], BaseArrayAdapter[Path]):
         return result
 
     @check_ctx_state
+    @CheckStorage()
     @WriteArrayLock()
     def update(
         self, array: Array, bounds: Slice, data: Data, *, timeout: int | SentinelType, token: AbstractToken
@@ -248,6 +257,7 @@ class LocalArrayAdapter(LocalAdapterMixin[Array], BaseArrayAdapter[Path]):
             raise DekerInstanceNotExistsError(f"{filename} doesn't exist") from None
 
     @check_ctx_state
+    @CheckStorage()
     @WriteArrayLock()
     def update_meta_custom_attributes(
         self, array: Array, attributes: dict, *, timeout: int | SentinelType, token: AbstractToken
@@ -280,6 +290,7 @@ class LocalArrayAdapter(LocalAdapterMixin[Array], BaseArrayAdapter[Path]):
             raise e
 
     @check_ctx_state
+    @CheckStorage(trash=True)
     @WriteArrayLock()
     def clear(self, array: Array, bounds: Slice, *, timeout: int | SentinelType, token: AbstractToken) -> None:
         """Set the cells within the bounds to the fill value, holding the file exclusively.
@@ -308,20 +319,23 @@ class LocalArrayAdapter(LocalAdapterMixin[Array], BaseArrayAdapter[Path]):
             raise DekerInstanceNotExistsError(f"{filename} doesn't exist") from None
 
     @check_ctx_state
+    @CheckStorage()
     def _adapter_iter(self, vid: str) -> Generator[Path, None, None]:
         """Iterate over all the Arrays symlinks in VArray.
 
         :param vid: Array vid attribute value
-        :yields: paths to the Arrays symlinks
+        :yields: paths to the Arrays symlinks; nothing if the VArray has none, unless the collections directory of the
+          storage is gone: ``DekerCriticalError``
         """
         root_path = self.collection_path / self.symlinks_dir / vid
-        for root, _, files in os.walk(root_path):
+        for root, _, files in os.walk(root_path, onerror=partial(check_walk_error, self.collection_path.parent)):
             for file in files:
                 if file.endswith(self.file_ext):
                     symlink = Path(os.path.join(root, file))
                     yield symlink
 
     @check_ctx_state
+    @CheckStorage(trash=True)
     def delete_all_by_vid(self, vid: str, collection: "Collection", *, token: AbstractToken) -> None:
         """Move every Array of a VArray to the trash, one after another, taking no lock; the trash is not emptied.
 
