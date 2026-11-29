@@ -20,13 +20,14 @@ import os
 from collections.abc import Generator
 from functools import partial
 from pathlib import Path
+from time import sleep
 from typing import TYPE_CHECKING, Optional
 
-from cantok import AbstractToken
+from cantok import AbstractToken, TimeoutToken
 from deker.ABC.base_adapters import BaseArrayAdapter
 from deker.arrays import Array
 from deker.ctx import CTX
-from deker.errors import DekerArrayError, DekerInstanceNotExistsError
+from deker.errors import DekerArrayError, DekerInstanceNotExistsError, DekerLockError
 from deker.locks import ClearingArrayLock, ReadArrayLock, WaitingReadArrayLock, WriteArrayLock
 from deker.schemas import AttributeSchema
 from deker.tools import get_main_path, get_symlink_path
@@ -34,9 +35,9 @@ from deker.tools.attributes import make_ordered_dict
 from deker.tools.decorators import check_ctx_state
 from deker.tools.path import check_storage_directory, get_temporary_path, raise_not_found
 from deker.types import ArrayMeta, Data, Numeric, Slice
-from deker_tools.cancel import check, mark_started
+from deker_tools.cancel import check, mark_started, write_token
 from deker_tools.slices import create_shape_from_slice
-from deker_tools.typings import SentinelType
+from deker_tools.typings import Sentinel, SentinelType, is_sentinel
 from numpy import ndarray
 
 from deker_local_adapters.collection_adapter import CheckStorage, check_walk_error, link_to_trash
@@ -56,8 +57,11 @@ class LocalArrayAdapter(LocalAdapterMixin[Array], BaseArrayAdapter[Path]):
 
     An ``Array`` is a main file in the data directory, named by its id, and a symlink to it in the symlinks
     directory, placed by its primary attributes. The reads hold a shared lock on the main file, the writes,
-    the clears and the attribute updates an exclusive one; the deletion takes no lock.
+    the clears and the attribute updates an exclusive one; the deletion takes no lock, and its lookup reads the
+    metadata without the lock too (``_read_meta_for_deletion``).
     """
+
+    META_READ_RETRY_INTERVAL = 0.01  # seconds between the reads of the metadata for a deletion: a write is short
 
     def __init__(
         self,
@@ -213,6 +217,58 @@ class LocalArrayAdapter(LocalAdapterMixin[Array], BaseArrayAdapter[Path]):
         except FileNotFoundError:
             raise_not_found(filename, self.collection_path.parent)
         return result
+
+    def _try_read_meta(self, path: Path) -> ArrayMeta | SentinelType:
+        """Read the metadata of the main file once, without any lock.
+
+        :param path: path to the main file
+        :returns: the metadata; ``Sentinel`` if a writer is changing the file: it does not open (``OSError``), has
+          no ``meta`` dataset while the custom attributes are replaced, or holds a cut JSON
+        :raises DekerInstanceNotExistsError: if the file is gone
+        """
+        try:
+            return self.storage_adapter.read_meta(path)
+        except FileNotFoundError:
+            raise_not_found(path, self.collection_path.parent)
+        except (OSError, DekerArrayError, ValueError):
+            return Sentinel
+
+    def _read_meta_for_deletion(self, path: Path) -> ArrayMeta:
+        """Read the metadata of the main file without its lock, again while a writer changes the file.
+
+        Only the lookup of an Array for its deletion reads so (``get_by_id`` and ``get_by_primary_attributes`` with
+        ``for_deletion``): the deletion takes no lock and does not care whether the file is whole. Every other
+        operation reads the metadata under the shared lock (``read_meta``), which a writer refuses at once. A writer
+        never makes this read return wrong metadata, it makes it fail for a moment: the read is tried again every
+        ``META_READ_RETRY_INTERVAL`` seconds for ``write_lock_timeout`` of the client (the lookup has no timeout of
+        its own), as long as the cancellation scope of the call is not cancelled. When the time is over, the file is
+        read once more under the shared lock (``read_meta``), which does not wait: a writer refuses it - the Array is
+        locked; nobody holds the file - it is broken, and the error of its read goes out.
+
+        :param path: path to the main file
+        :returns: array metadata
+        :raises DekerLockError: if a writer still holds the file once ``write_lock_timeout`` of the client is over
+        :raises DekerInstanceNotExistsError: if the file is gone
+        :raises TokenCancelledError: if the cancellation scope is cancelled while the read is tried again
+        :raises DekerArrayError: if nobody writes the file and it has no ``meta`` dataset; any other error of the
+          read of a broken file goes out as the storage adapter raises it
+        """
+        token = write_token()
+        deadline = TimeoutToken(self.ctx.config.write_lock_timeout)
+        meta = self._try_read_meta(path)
+        while is_sentinel(meta):
+            if deadline.cancelled:
+                try:
+                    return self.read_meta(path)
+                except DekerLockError:
+                    array_id = path.name.removesuffix(self.file_ext)
+                    raise DekerLockError(
+                        f"Array {array_id} is locked by a writer, its metadata cannot be read for the deletion"
+                    ) from None
+            check(token)
+            sleep(self.META_READ_RETRY_INTERVAL)
+            meta = self._try_read_meta(path)
+        return meta
 
     @check_ctx_state
     @CheckStorage()

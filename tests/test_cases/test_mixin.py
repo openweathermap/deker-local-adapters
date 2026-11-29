@@ -752,6 +752,21 @@ class TestArrayWhoseFileIsGone:
                 array.delete()
 
 
+class TestVArrayLookupForTheDeletion:
+    """The json file of a VArray is read without a lock anyway: the lookup for the deletion reads it as every lookup."""
+
+    @pytest.mark.parametrize("for_deletion", [True, False])
+    def test_varray_is_read_as_always(self, inserted_varray: VArray, mocker: MockerFixture, for_deletion: bool):
+        adapter = inserted_varray._adapter
+        read = mocker.spy(adapter, "read_meta")
+        collection = inserted_varray._VArray__collection
+        array_adapter = inserted_varray._VArray__array_adapter
+        found = adapter.get_by_id(inserted_varray.id, collection, array_adapter, adapter, for_deletion=for_deletion)
+        assert isinstance(found, VArray)
+        assert found.id == inserted_varray.id
+        read.assert_called_once_with(adapter._get_main_path_to_file(inserted_varray))
+
+
 # --- the rules of the creators: the collection is never made again, the created files are checked afterwards ---------
 
 BEFORE_FIRST_DIRECTORY = "before the first directory"
@@ -1152,9 +1167,21 @@ MIXIN_METHODS = [
     ("is_deleted", lambda adapter, array: adapter.is_deleted(array), False),
     ("get_by_id", lambda adapter, array: adapter.get_by_id(array.id, array._collection, adapter, None), False),
     (
+        "get_by_id for the deletion",
+        lambda adapter, array: adapter.get_by_id(array.id, array._collection, adapter, None, for_deletion=True),
+        False,
+    ),
+    (
         "get_by_primary_attributes",
         lambda adapter, array: adapter.get_by_primary_attributes(
             {}, array._collection.array_schema, array._collection, adapter, None
+        ),
+        False,
+    ),
+    (
+        "get_by_primary_attributes for the deletion",
+        lambda adapter, array: adapter.get_by_primary_attributes(
+            {}, array._collection.array_schema, array._collection, adapter, None, for_deletion=True
         ),
         False,
     ),

@@ -1,11 +1,15 @@
+import errno
 import json
 import os
 import threading
 import time
 
-from collections.abc import Iterator
+from collections import Counter
+from collections.abc import Callable, Iterator
 from datetime import datetime, timezone
+from enum import Enum
 from functools import partial
+from multiprocessing import get_context
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
@@ -28,12 +32,14 @@ from deker.errors import (
 from deker.flock import Flock
 from deker.schemas import ArraySchema, AttributeSchema, DimensionSchema, VArraySchema
 from deker.tools import get_paths
+from deker.types import IntegrityCheck
 from deker_tools.cancel import TokenCancelledError, cancellation_scope, read_token, write_token
 from deker_tools.typings import Sentinel
 from pytest_mock import MockerFixture
 
 from tests.conftest import Missing, check_entry, check_not_found, entry_cases
 from tests.parameters.index_exp_params import valid_index_exp_params
+from tests.parameters.uri import embedded_uri
 from tests.test_cases.test_mixin import (
     AFTER_CHECK,
     BEFORE_CHECK,
@@ -50,6 +56,7 @@ from tests.test_cases.test_mixin import (
     watch_creator,
 )
 
+import deker_local_adapters.array_adapter
 import deker_local_adapters.mixin
 
 from deker_local_adapters import AdaptersFactory, LocalArrayAdapter
@@ -1341,3 +1348,448 @@ class TestClearOfTheWholeArray:
                 inserted_array, np.index_exp[:], timeout=1, background=False, _empty_trash=True, token=DefaultToken()
             )
         assert str(error.value) == f"{inserted_array} is locked by another clearing"
+
+
+# --- what every reader gets while another process writes the same Array ----------------------------------------------
+
+CONCURRENT_SHAPE = (20, 100, 100)
+CONCURRENT_LOCK_TIMEOUT = 2  # seconds the writer waits for a lock, and the read of the meta for the deletion tries
+READING_SECONDS = 0.8  # how long a repeated reader reads while the writer writes
+READER_PAUSE = 0.005  # seconds between the reads of a repeated reader: a stream of requests, not a siege
+NOTE_SIZES = 2000  # the json of the meta changes its size with every update of the attributes, as in the probe
+OK = "ok"
+LOCKED = "DekerLockError"
+NOT_EXISTING = "DekerInstanceNotExistsError"
+
+
+class WriteMode(Enum):
+    """How the writer of the other process changes the file of the Array; every write opens the file anew."""
+
+    SLICES = "slices"  # writes a plane of the data
+    CLEARING_A_PART = "clearing a part"  # writes a plane, then clears it: the data dataset is deleted and made again
+    CLEARING_THE_WHOLE = "clearing the whole"  # writes a plane, then clears every cell: a new file replaces the file
+    ATTRIBUTES = "attributes"  # replaces the custom attributes: the meta dataset is deleted and made again
+
+
+class Writer:
+    """Write one Array in a loop in another process until told to stop.
+
+    :param mode: how the file is changed
+    :param pause: seconds between the writes
+    """
+
+    def __init__(self, mode: WriteMode, pause: float) -> None:
+        self.mode = mode
+        self.pause = pause
+
+    def write(self, array: Array, number: int) -> None:
+        """Make one write: a plane gets the number of the write as its value, or the step of the mode is made.
+
+        :param array: the Array
+        :param number: the number of the write
+        """
+        plane = (number // 2) % CONCURRENT_SHAPE[0]
+        if self.mode is WriteMode.ATTRIBUTES:
+            array.update_custom_attributes({"note": "x" * (number % NOTE_SIZES)})
+        elif self.mode is WriteMode.SLICES or number % 2 == 0:
+            array[plane].update(np.full(CONCURRENT_SHAPE[1:], float(number)))
+        elif self.mode is WriteMode.CLEARING_A_PART:
+            array[plane].clear()
+        else:
+            array[:].clear()
+
+    def __call__(self, uri: str, collection: str, array_id: str, started, stop, results) -> None:
+        with Client(uri, write_lock_timeout=CONCURRENT_LOCK_TIMEOUT, loglevel="CRITICAL") as client:
+            array = client.get_collection(collection).arrays.filter({"id": array_id}).first()
+            writes = refused = 0
+            gone = False
+            while not stop.is_set() and not gone:
+                try:
+                    self.write(array, writes)
+                    writes += 1
+                except DekerLockError:
+                    refused += 1
+                except DekerInstanceNotExistsError:
+                    gone = True
+                started.set()
+                time.sleep(self.pause)
+            results.put((writes, refused, gone))
+
+
+CONCURRENT_WRITERS = {
+    "slices, no pause": Writer(WriteMode.SLICES, 0),
+    "slices, 1 ms": Writer(WriteMode.SLICES, 0.001),
+    "slices, 20 ms": Writer(WriteMode.SLICES, 0.02),
+    "clearing a part": Writer(WriteMode.CLEARING_A_PART, 0),
+    "clearing the whole": Writer(WriteMode.CLEARING_THE_WHOLE, 0),
+    "attributes": Writer(WriteMode.ATTRIBUTES, 0),
+}
+
+
+def concurrent_schema() -> ArraySchema:
+    """Schema of the Array the processes share: a primary attribute puts its symlink apart, a custom one changes."""
+    return ArraySchema(
+        dtype=float,
+        dimensions=[DimensionSchema(name=name, size=size) for name, size in zip("xyz", CONCURRENT_SHAPE, strict=True)],
+        attributes=[
+            AttributeSchema(name="tag", dtype=int, primary=True),
+            AttributeSchema(name="note", dtype=str, primary=False),
+        ],
+    )
+
+
+def uniform_planes(data: np.ndarray) -> bool:
+    """Tell that every plane holds one value: written whole by one write, or empty.
+
+    :param data: the data of the Array
+    :returns: ``True`` if no plane is torn
+    """
+    flat = data.reshape(data.shape[0], -1)
+    first = flat[:, :1]
+    return bool(np.all((flat == first) | (np.isnan(flat) & np.isnan(first))))
+
+
+def read_meta_under_the_lock(array: Array) -> str:
+    meta = array._adapter.read_meta(array)
+    return OK if meta["id"] == array.id and meta["primary_attributes"] == {"tag": 1} else f"wrong meta {meta}"
+
+
+def read_data_under_the_lock(array: Array) -> str:
+    data = array._adapter.read_data(array, np.index_exp[:], timeout=Sentinel, token=DefaultToken())
+    return OK if uniform_planes(np.asarray(data)) else "torn data"
+
+
+def update_the_attributes(array: Array) -> str:
+    array._adapter.update_meta_custom_attributes(array, {"note": "reader"}, timeout=1, token=DefaultToken())
+    return OK
+
+
+def found_by_id(array: Array, for_deletion: bool) -> Array | None:
+    adapter = array._adapter
+    if for_deletion:
+        return adapter.get_by_id(array.id, array._collection, adapter, None, for_deletion=True)
+    return adapter.get_by_id(array.id, array._collection, adapter, None)
+
+
+def read_meta_for_the_deletion(array: Array) -> str:
+    found = found_by_id(array, for_deletion=True)
+    if found is None:
+        return "not found"
+    return OK if found.id == array.id and dict(found.primary_attributes) == {"tag": 1} else "wrong array"
+
+
+def delete_found(array: Array, for_deletion: bool) -> str:
+    found = found_by_id(array, for_deletion)
+    if found is None:
+        return "not found"
+    found.delete()
+    return OK
+
+
+# name: (the reader, repeated while the writer writes, the outcomes it may get)
+CONCURRENT_READERS: dict[str, tuple[Callable[[Array], str], bool, set[str]]] = {
+    "read_meta under the lock": (read_meta_under_the_lock, True, {OK, LOCKED}),
+    "read_data under the lock": (read_data_under_the_lock, True, {OK, LOCKED}),
+    "update_meta_custom_attributes": (update_the_attributes, True, {OK, LOCKED}),
+    "meta read for the deletion": (read_meta_for_the_deletion, True, {OK}),
+    "deletion by id": (partial(delete_found, for_deletion=True), False, {OK}),
+    "deletion by id, lookup under the lock": (partial(delete_found, for_deletion=False), False, {OK, LOCKED}),
+}
+
+
+def run_reader(read: Callable[[Array], str], array: Array, repeated: bool) -> Counter:
+    """Read while the writer writes and count the outcomes.
+
+    :param read: the reader
+    :param array: the Array, as the reading process knows it
+    :param repeated: read again every ``READER_PAUSE`` until ``READING_SECONDS`` are over; once otherwise
+    :returns: the number of every outcome
+    """
+    outcomes: Counter = Counter()
+    deadline = time.monotonic() + READING_SECONDS
+    while True:
+        try:
+            outcomes[read(array)] += 1
+        except DekerLockError:
+            outcomes[LOCKED] += 1
+        except DekerInstanceNotExistsError:
+            outcomes[NOT_EXISTING] += 1
+        except Exception as error:  # noqa: BLE001  # any other outcome is counted, and the test names it
+            outcomes[f"{type(error).__name__}: {error}"] += 1
+        if not repeated or time.monotonic() >= deadline:
+            return outcomes
+        time.sleep(READER_PAUSE)
+
+
+def check_the_storage_after(client: Client, collection: Collection, array_id: str, deleted: bool) -> None:
+    """Check that the file is whole once the writer has stopped: data, meta and counter, and the whole storage.
+
+    :param client: client of the storage
+    :param collection: the collection of the Array
+    :param array_id: id of the Array
+    :param deleted: the reader has deleted the Array
+    """
+    found = collection.arrays.filter({"id": array_id}).first()
+    if deleted:
+        assert found is None
+    else:
+        assert found is not None
+        assert dict(found.primary_attributes) == {"tag": 1}
+        assert uniform_planes(np.asarray(found[:].read()))
+        file = found._adapter._get_main_path_to_file(found)
+        storage = found._adapter.storage_adapter
+        assert storage.read_empty_cells(file) == storage.count_empty_cells(file, found.shape, found.fill_value)
+    report = client.check_integrity(collection.name, checks=list(IntegrityCheck))
+    assert report.ok, report.findings
+
+
+class TestReadersOfAnArrayWrittenByAnotherProcess:
+    """What every reader of an Array gets while another process writes it; the file stays whole afterwards.
+
+    The outcomes of every case go to the junit report (``record_property``): the table of the outcomes is built from it.
+    """
+
+    @pytest.fixture
+    def concurrent_client(self, tmp_path: Path) -> Iterator[Client]:
+        with Client(
+            embedded_uri(tmp_path / "storage"), write_lock_timeout=CONCURRENT_LOCK_TIMEOUT, loglevel="CRITICAL"
+        ) as client:
+            yield client
+
+    @pytest.mark.timeout(30)
+    @pytest.mark.parametrize("reader", list(CONCURRENT_READERS))
+    @pytest.mark.parametrize("writer", list(CONCURRENT_WRITERS))
+    def test_reader_meets_the_writer(
+        self, concurrent_client: Client, tmp_path: Path, record_property, writer: str, reader: str
+    ):
+        collection = concurrent_client.create_collection("concurrent", concurrent_schema())
+        array = collection.arrays.create({"tag": 1}, {"note": ""})
+        read, repeated, allowed = CONCURRENT_READERS[reader]
+        context = get_context("spawn")
+        started, stop, results = context.Event(), context.Event(), context.Queue()
+        process = context.Process(
+            target=CONCURRENT_WRITERS[writer],
+            args=(embedded_uri(tmp_path / "storage"), collection.name, array.id, started, stop, results),
+        )
+        process.start()
+        try:
+            assert started.wait(10)
+            outcomes = run_reader(read, array, repeated)
+        finally:
+            stop.set()
+            writes, refused, gone = results.get(timeout=10)
+            process.join(10)
+        record_property("outcomes", dict(outcomes))
+        record_property("writer", {"writes": writes, "refused": refused, "gone": gone})
+        assert set(outcomes) <= allowed, outcomes
+        deleted = not repeated and outcomes[OK] == 1
+        assert deleted or not gone
+        check_the_storage_after(concurrent_client, collection, array.id, deleted)
+
+
+def look_up(array: Array, by: str, for_deletion: bool) -> Array | None:
+    """Find the Array as a lookup does: by its id or by its primary attributes, for the deletion or not.
+
+    :param array: the Array
+    :param by: ``"id"`` or ``"primary attributes"``
+    :param for_deletion: read the meta without the lock
+    :returns: what the lookup finds
+    """
+    adapter = array._adapter
+    collection = array._collection
+    if by == "id":
+        return adapter.get_by_id(array.id, collection, adapter, None, for_deletion=for_deletion)
+    schema = collection.array_schema
+    return adapter.get_by_primary_attributes({"tag": 1}, schema, collection, adapter, None, for_deletion=for_deletion)
+
+
+class FailThenRead:
+    """Stand for ``read_meta`` of the storage adapter: fails as a file being written fails, then reads.
+
+    :param method: the real method
+    :param errors: what the reads raise, one after another, before the real read
+    """
+
+    def __init__(self, method, errors: list[Exception]) -> None:
+        self.method = method
+        self.errors = errors
+        self.calls = 0
+
+    def __call__(self, path: Path):
+        self.calls += 1
+        if self.calls <= len(self.errors):
+            raise self.errors[self.calls - 1]
+        return self.method(path)
+
+
+class FailAfterMovingAway:
+    """Stand for ``read_meta`` of the storage adapter: the main file is moved away at the first read, as a deletion
+    meanwhile does, and every read fails as the opening of a file being written fails.
+
+    :param main: the main file
+    :param target: where it is moved to
+    """
+
+    def __init__(self, main: Path, target: Path) -> None:
+        self.main = main
+        self.target = target
+
+    def __call__(self, path: Path):
+        if self.main.exists():
+            self.main.rename(self.target / self.main.name)
+        raise OSError("Unable to synchronously open file (truncated file)")
+
+
+# what a reader without the lock meets while a writer changes the file (the probe of 28.11)
+WRITER_FAILURES = [
+    pytest.param(OSError("Unable to synchronously open file (invalid file space strategy)"), id="open fails"),
+    pytest.param(OSError("Unable to synchronously open file (truncated file)"), id="truncated file"),
+    pytest.param(DekerArrayError("No metadata in the array."), id="no meta dataset"),
+    pytest.param(json.JSONDecodeError("Unterminated string", '{"id": "', 7), id="json cut"),
+    pytest.param(UnicodeDecodeError("utf-8", b"\xff", 0, 1, "invalid start byte"), id="bytes cut"),
+]
+LOOKUPS = ["id", "primary attributes"]
+
+
+class TestMetaReadForTheDeletion:
+    """The lookup for the deletion reads the meta without the lock, again while a writer changes the file; every other
+    lookup reads under the lock.
+    """
+
+    @pytest.fixture
+    def concurrent_array(self, own_client: Client) -> Array:
+        return own_client.create_collection("own", concurrent_schema()).arrays.create({"tag": 1}, {"note": ""})
+
+    @pytest.mark.parametrize("by", LOOKUPS)
+    @pytest.mark.parametrize("for_deletion", [True, False])
+    def test_writer_refuses_only_the_lookup_under_the_lock(self, concurrent_array: Array, by: str, for_deletion: bool):
+        main = concurrent_array._adapter._get_main_path_to_file(concurrent_array)
+        with Flock(main):
+            if for_deletion:
+                found = look_up(concurrent_array, by, for_deletion)
+                assert found is not None
+                assert (found.id, dict(found.primary_attributes)) == (concurrent_array.id, {"tag": 1})
+                assert found.custom_attributes == {"note": ""}
+            else:
+                with pytest.raises(DekerLockError) as error:
+                    look_up(concurrent_array, by, for_deletion)
+                assert str(error.value) == (
+                    f"Array {concurrent_array.id} is locked for update operation, cannot be read."
+                )
+
+    @pytest.mark.parametrize("by", LOOKUPS)
+    @pytest.mark.parametrize("failure", WRITER_FAILURES)
+    def test_read_failed_by_the_writer_is_tried_again(
+        self, concurrent_array: Array, mocker: MockerFixture, by: str, failure: Exception
+    ):
+        adapter = concurrent_array._adapter
+        read = FailThenRead(adapter.storage_adapter.read_meta, [failure, failure])
+        mocker.patch.object(adapter.storage_adapter, "read_meta", side_effect=read)
+        pause = mocker.patch.object(deker_local_adapters.array_adapter, "sleep")
+        found = look_up(concurrent_array, by, for_deletion=True)
+        assert found is not None
+        assert found.id == concurrent_array.id
+        assert read.calls == 3
+        assert pause.call_args_list == [mocker.call(LocalArrayAdapter.META_READ_RETRY_INTERVAL)] * 2
+
+    @pytest.mark.timeout(10)
+    @pytest.mark.parametrize("held", [True, False], ids=["writer holds the file", "nobody holds the file"])
+    @pytest.mark.parametrize("failure", WRITER_FAILURES)
+    def test_time_over_tells_a_writer_from_a_broken_file(
+        self, concurrent_array: Array, mocker: MockerFixture, failure: Exception, held: bool
+    ):
+        """The reads fail for ``write_lock_timeout`` of the client, then the file is read once under the shared lock:
+        a writer refuses it - the Array is locked; nobody holds the file - it is broken, its error goes out.
+        """
+        adapter = concurrent_array._adapter
+        mocker.patch.object(adapter.ctx.config, "write_lock_timeout", 1)
+        read = mocker.patch.object(adapter.storage_adapter, "read_meta", side_effect=failure)
+        main = adapter._get_main_path_to_file(concurrent_array)
+        writer = Flock(main)
+        if held:
+            writer.acquire()
+        started = time.monotonic()
+        try:
+            with pytest.raises(Exception) as error:  # noqa: PT011  # the class is checked below, per case
+                look_up(concurrent_array, "id", for_deletion=True)
+        finally:
+            writer.release()
+        assert 1 <= time.monotonic() - started < 3
+        if held:
+            assert type(error.value) is DekerLockError
+            assert str(error.value) == (
+                f"Array {concurrent_array.id} is locked by a writer, its metadata cannot be read for the deletion"
+            )
+        else:
+            assert error.value is failure
+        assert read.call_count > 2
+
+    @pytest.mark.timeout(10)
+    def test_file_without_meta_nobody_writes_is_an_array_error(self, concurrent_array: Array, mocker: MockerFixture):
+        adapter = concurrent_array._adapter
+        mocker.patch.object(adapter.ctx.config, "write_lock_timeout", 1)
+        with h5py.File(adapter._get_main_path_to_file(concurrent_array), "r+", locking=False) as file:
+            del file["meta"]
+        started = time.monotonic()
+        with pytest.raises(DekerArrayError) as error:
+            look_up(concurrent_array, "id", for_deletion=True)
+        assert 1 <= time.monotonic() - started < 3
+        assert str(error.value) == "No metadata in the array. Try to delete and recreate the array."
+
+    @pytest.mark.timeout(10)
+    @pytest.mark.parametrize("by", LOOKUPS)
+    def test_file_gone_when_the_time_is_over_is_not_found(
+        self, concurrent_array: Array, mocker: MockerFixture, tmp_path: Path, by: str
+    ):
+        adapter = concurrent_array._adapter
+        mocker.patch.object(adapter.ctx.config, "write_lock_timeout", 1)
+        main = adapter._get_main_path_to_file(concurrent_array)
+        mocker.patch.object(adapter.storage_adapter, "read_meta", side_effect=FailAfterMovingAway(main, tmp_path))
+        if by == "id":
+            assert look_up(concurrent_array, by, for_deletion=True) is None
+        else:
+            with pytest.raises(DekerInstanceNotExistsError) as error:
+                look_up(concurrent_array, by, for_deletion=True)
+            assert str(error.value) == f"{main} doesn't exist"
+
+    @pytest.mark.parametrize("storage_gone", STORAGE_GONE)
+    def test_file_gone_is_not_found(self, concurrent_array: Array, mocker: MockerFixture, storage_gone: bool):
+        adapter = concurrent_array._adapter
+        main = adapter._get_main_path_to_file(concurrent_array)
+        missing = Missing(adapter.collection_path.parent, storage_gone)
+        mocker.patch.object(adapter.storage_adapter, "read_meta", side_effect=missing)
+        check_not_found(lambda: adapter._read_meta_for_deletion(main), missing, f"{main} doesn't exist")
+
+    @pytest.mark.parametrize("for_deletion", [True, False])
+    @pytest.mark.parametrize("by", LOOKUPS)
+    def test_file_gone_meanwhile_is_found_as_by_the_lookup_under_the_lock(
+        self, concurrent_array: Array, mocker: MockerFixture, by: str, for_deletion: bool
+    ):
+        """By the id: no Array; by the primary attributes: the symlink does not exist, whatever the read."""
+        adapter = concurrent_array._adapter
+        mocker.patch.object(adapter.storage_adapter, "read_meta", side_effect=FileNotFoundError(errno.ENOENT, "gone"))
+        if by == "id":
+            assert look_up(concurrent_array, by, for_deletion) is None
+        else:
+            symlink = adapter._get_symlink_to_file(concurrent_array)
+            with pytest.raises(DekerInstanceNotExistsError) as error:
+                look_up(concurrent_array, by, for_deletion)
+            assert str(error.value) == f"{symlink} doesn't exist"
+
+    def test_cancelled_scope_stops_the_tries(self, concurrent_array: Array, mocker: MockerFixture):
+        adapter = concurrent_array._adapter
+        read = mocker.patch.object(adapter.storage_adapter, "read_meta", side_effect=OSError("truncated file"))
+        scope = SimpleToken()
+        scope.cancel()
+        with cancellation_scope(scope), pytest.raises(TokenCancelledError):
+            look_up(concurrent_array, "id", for_deletion=True)
+        assert read.call_count == 1
+
+    @pytest.mark.parametrize("by", LOOKUPS)
+    def test_other_lookups_read_under_the_lock(self, concurrent_array: Array, mocker: MockerFixture, by: str):
+        adapter = concurrent_array._adapter
+        unlocked = mocker.spy(adapter, "_read_meta_for_deletion")
+        found = look_up(concurrent_array, by, for_deletion=False)
+        assert found is not None
+        assert found.id == concurrent_array.id
+        unlocked.assert_not_called()

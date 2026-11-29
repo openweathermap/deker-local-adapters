@@ -76,6 +76,17 @@ class LocalAdapterMixin(SelfLoggerMixin, IArrayAdapter[Path, ArrayT]):
         """
         pass
 
+    def _read_meta_for_deletion(self, path: Path) -> ArrayMeta:
+        """Read the metadata of an array for its deletion: as ``read_meta`` reads them.
+
+        The json file of a VArray is read without a lock anyway; ``LocalArrayAdapter`` reads the file of an Array
+        without its lock here.
+
+        :param path: path to the main file
+        :returns: array metadata
+        """
+        return self.read_meta(path)
+
     def _remove_empty_parents(self, file: Path) -> None:
         """Remove the directories above a file while they are empty, up to the data or symlinks directory.
 
@@ -351,6 +362,8 @@ class LocalAdapterMixin(SelfLoggerMixin, IArrayAdapter[Path, ArrayT]):
         collection: "Collection",
         array_adapter: "BaseArrayAdapter",
         varray_adapter: Optional["BaseVArrayAdapter"],
+        *,
+        for_deletion: bool,
     ) -> ArrayT:
         """Read meta and make an array/varray object from it.
 
@@ -358,10 +371,12 @@ class LocalAdapterMixin(SelfLoggerMixin, IArrayAdapter[Path, ArrayT]):
         :param collection: Collection instance
         :param array_adapter: Arrays' adapter
         :param varray_adapter: VArrays' adapter, passed by VArrays' adapters only
+        :param for_deletion: read the metadata for the deletion (``_read_meta_for_deletion``); ``False`` -
+          ``read_meta``
         :returns: Array or VArray built from the meta
         :raises DekerMetaDataError: if the metadata is invalid or corrupted
         """
-        meta = self.read_meta(path)
+        meta = self._read_meta_for_deletion(path) if for_deletion else self.read_meta(path)
 
         # a VArrays' adapter gets the VArrays' adapter, an Arrays' adapter does not: the kind matches ``ArrayT``
         array: Array | VArray
@@ -409,6 +424,8 @@ class LocalAdapterMixin(SelfLoggerMixin, IArrayAdapter[Path, ArrayT]):
         collection: "Collection",
         array_adapter: "BaseArrayAdapter",
         varray_adapter: Optional["BaseVArrayAdapter"],
+        *,
+        for_deletion: bool = False,
     ) -> ArrayT | None:
         """Find (V)Array by given primary attributes.
 
@@ -417,14 +434,19 @@ class LocalAdapterMixin(SelfLoggerMixin, IArrayAdapter[Path, ArrayT]):
         :param collection: Collection instance
         :param array_adapter: Arrays' adapter
         :param varray_adapter: VArrays' adapter
+        :param for_deletion: the Array is looked up to be deleted: its metadata are read without the lock of its file,
+          again while a writer changes the file (``LocalArrayAdapter._read_meta_for_deletion``). Only the deletion
+          asks so; ``False`` - under the lock, as every other operation reads them. A VArray is read as always
         :returns: matching Array or VArray, or ``None`` if nothing was found
         :raises DekerFilterError: if the attributes are not exactly the primary attributes of the schema
         :raises DekerBrokenSymlinkError: if the symlink of the attributes points to a missing file
+        :raises DekerLockError: if a writer holds the file of the Array: at once, or, for the deletion, if the
+          metadata cannot be read within ``write_lock_timeout`` of the client
         """
         path = self._symlink_by_primary_attributes(self._check_primary_attributes(primary_attributes, schema), schema)
         if path is None:
             return None
-        return self._init_array(path, collection, array_adapter, varray_adapter)
+        return self._init_array(path, collection, array_adapter, varray_adapter, for_deletion=for_deletion)
 
     @CheckStorage()
     def get_id_by_primary_attributes(self, primary_attributes: dict, schema: "BaseArraysSchema") -> str | None:
@@ -448,6 +470,8 @@ class LocalAdapterMixin(SelfLoggerMixin, IArrayAdapter[Path, ArrayT]):
         collection: "Collection",
         array_adapter: "BaseArrayAdapter",
         varray_adapter: Optional["BaseVArrayAdapter"],
+        *,
+        for_deletion: bool = False,
     ) -> ArrayT | None:
         """Find (V)Array by id.
 
@@ -455,7 +479,12 @@ class LocalAdapterMixin(SelfLoggerMixin, IArrayAdapter[Path, ArrayT]):
         :param collection: Collection
         :param array_adapter: Arrays' adapter
         :param varray_adapter: VArrays' adapter
+        :param for_deletion: the Array is looked up to be deleted: its metadata are read without the lock of its file,
+          again while a writer changes the file (``LocalArrayAdapter._read_meta_for_deletion``). Only the deletion
+          asks so; ``False`` - under the lock, as every other operation reads them. A VArray is read as always
         :returns: Array or VArray with the id, or ``None`` if its file does not exist or is gone while it is read
+        :raises DekerLockError: if a writer holds the file of the Array: at once, or, for the deletion, if the
+          metadata cannot be read within ``write_lock_timeout`` of the client
         """
         filename = id_ + self.file_ext
 
@@ -465,7 +494,7 @@ class LocalAdapterMixin(SelfLoggerMixin, IArrayAdapter[Path, ArrayT]):
         if file.exists():
             self.logger.debug("filtered %s", file)
             try:
-                return self._init_array(file, collection, array_adapter, varray_adapter)
+                return self._init_array(file, collection, array_adapter, varray_adapter, for_deletion=for_deletion)
             except DekerInstanceNotExistsError:
                 return None  # the file is gone since it was found
         check_storage_directory(self.collection_path.parent)
