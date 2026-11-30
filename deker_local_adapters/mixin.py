@@ -27,11 +27,12 @@ from cantok import AbstractToken
 from deker.ABC.base_adapters import IArrayAdapter
 from deker.ABC.base_locks import wait_for_unlock
 from deker.arrays import Array, VArray
-from deker.errors import DekerArrayError, DekerInstanceNotExistsError, DekerLockError, DekerValidationError
+from deker.errors import DekerArrayAlreadyExistsError, DekerLockError
 from deker.flock import Flock
 from deker.log import SelfLoggerMixin
 from deker.tools import get_main_path, get_paths, get_symlink_path
-from deker.tools.decorators import check_ctx_state
+from deker.tools.attributes import serialize_attribute_value
+from deker.tools.decorators import NOT_EXISTING_ERRORS, check_ctx_state
 from deker.tools.path import check_storage_directory, raise_not_found
 from deker.types import ArrayMeta
 from deker.types.private.typings import ArrayT
@@ -220,7 +221,8 @@ class LocalAdapterMixin(SelfLoggerMixin, IArrayAdapter[Path, ArrayT]):
 
         :param array: Array or VArray
         :returns: paths to the main file and to its symlink
-        :raises DekerInstanceNotExistsError: if the directory of the collection, or a level above, is gone
+        :raises DekerCollectionNotExistsError: if the directory of the collection is gone
+        :raises DekerInstanceNotExistsError: if a level inside the collection is gone
         """
         paths = get_paths(array, self.collection_path)
         paths.create(self.collection_path)
@@ -229,21 +231,29 @@ class LocalAdapterMixin(SelfLoggerMixin, IArrayAdapter[Path, ArrayT]):
         sym_filename = paths.symlink / file
         return main_filename, sym_filename
 
-    def check_symlink_existence(self, file: Path) -> None:
+    def check_symlink_existence(self, array: ArrayT, file: Path) -> None:
         """Check that the symlink directory of the primary attributes of a (V)Array is empty.
 
+        The error names the primary attributes, in the order of the schema and serialized as in the metadata (a
+        datetime as an ISO string), and the collection; the path is only logged: the text may reach a client.
+
+        :param array: the (V)Array to be created
         :param file: Path to symlink
-        :raises DekerValidationError: if a (V)Array with the same primary attributes exists
+        :raises DekerArrayAlreadyExistsError: if a (V)Array with the same primary attributes exists
         :raises DekerInstanceNotExistsError: if the symlink directory is gone
+        :raises DekerCollectionNotExistsError: if the collection is deleted
         """
         try:
             empty = is_empty(file.parent)
         except NotADirectoryError:
             raise_not_found(file.parent, self.collection_path.parent)
         if not empty:
-            message = f"File {file.resolve()} already exists"
-            self.logger.warning(message)
-            raise DekerValidationError(message)
+            self.logger.warning("File %s already exists", file.resolve())
+            attributes = {key: serialize_attribute_value(value) for key, value in array.primary_attributes.items()}
+            raise DekerArrayAlreadyExistsError(
+                f"{array.__class__.__name__} with primary attributes {attributes} already exists "
+                f"in collection {array.collection}"
+            )
 
     @staticmethod
     def _try_lock(flock: Flock) -> bool:
@@ -271,6 +281,7 @@ class LocalAdapterMixin(SelfLoggerMixin, IArrayAdapter[Path, ArrayT]):
         :returns: the held flock, to be released by the caller
         :raises DekerLockError: if the directory is not released within the timeout
         :raises DekerInstanceNotExistsError: if the directory is gone
+        :raises DekerCollectionNotExistsError: if the collection is deleted
         """
         flock = Flock(directory)
         try:
@@ -307,13 +318,16 @@ class LocalAdapterMixin(SelfLoggerMixin, IArrayAdapter[Path, ArrayT]):
         :param main_filename: path to the main file
         :param sym_filename: path to the symlink
         :param checked: other paths that shall be there after the creation: the symlink of the VArray of an Array
-        :raises DekerArrayError: if the main file already exists
+        :raises DekerArrayAlreadyExistsError: if the main file already exists: a (V)Array with the same id exists
         :raises DekerInstanceNotExistsError: if a directory of the files or a checked path is gone
+        :raises DekerCollectionNotExistsError: if the collection is deleted
         """
         try:
             self._create_main_file(array, main_filename)
         except FileExistsError:
-            raise DekerArrayError(f"File {main_filename.resolve()} already exists")
+            raise DekerArrayAlreadyExistsError(
+                f"{array.__class__.__name__} with id {array.id} already exists in collection {array.collection}"
+            ) from None
         except FileNotFoundError:
             raise_not_found(main_filename.parent, self.collection_path.parent)
         try:
@@ -337,10 +351,10 @@ class LocalAdapterMixin(SelfLoggerMixin, IArrayAdapter[Path, ArrayT]):
         :param token: token of the write operation
         :param checked: other paths that shall be there after the creation: the symlink of the VArray of an Array
         :returns: the same instance, once its files are created
-        :raises DekerValidationError: if a (V)Array with the same primary attributes exists
-        :raises DekerArrayError: if the main file already exists
-        :raises DekerInstanceNotExistsError: if the collection (or the VArray of an Array) is deleted or cleared
+        :raises DekerArrayAlreadyExistsError: if a (V)Array with the same primary attributes or the same id exists
+        :raises DekerInstanceNotExistsError: if the collection is cleared or the VArray of an Array is deleted
           meanwhile; what was created is removed
+        :raises DekerCollectionNotExistsError: if the collection is deleted meanwhile; what was created is removed
         """
         main_filename, sym_filename = self._get_filenames_for_create_methods(array)
         if not array.primary_attributes:
@@ -349,7 +363,7 @@ class LocalAdapterMixin(SelfLoggerMixin, IArrayAdapter[Path, ArrayT]):
             return array
         directory_lock = self._lock_symlink_directory(sym_filename.parent, timeout=timeout, token=token)
         try:
-            self.check_symlink_existence(sym_filename)
+            self.check_symlink_existence(array, sym_filename)
             mark_started(token)
             self._create_files(array, main_filename, sym_filename, checked)
         finally:
@@ -495,8 +509,8 @@ class LocalAdapterMixin(SelfLoggerMixin, IArrayAdapter[Path, ArrayT]):
             self.logger.debug("filtered %s", file)
             try:
                 return self._init_array(file, collection, array_adapter, varray_adapter, for_deletion=for_deletion)
-            except DekerInstanceNotExistsError:
-                return None  # the file is gone since it was found
+            except NOT_EXISTING_ERRORS:
+                return None  # the file, or its collection, is gone since it was found
         check_storage_directory(self.collection_path.parent)
         return None
 
@@ -515,6 +529,6 @@ class LocalAdapterMixin(SelfLoggerMixin, IArrayAdapter[Path, ArrayT]):
                 path = Path(os.path.join(root, file))
                 try:
                     meta = self.read_meta(path)
-                except DekerInstanceNotExistsError:
+                except NOT_EXISTING_ERRORS:
                     continue
                 yield meta

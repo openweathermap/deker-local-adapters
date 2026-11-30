@@ -25,7 +25,7 @@ from deker.ABC import BaseStorageAdapter
 from deker.ABC.base_adapters import BaseVArrayAdapter
 from deker.arrays import VArray
 from deker.ctx import CTX
-from deker.errors import DekerArrayError, DekerInstanceNotExistsError
+from deker.errors import DekerArrayError
 from deker.locks import UpdateMetaAttributeLock
 from deker.tools import get_paths
 from deker.tools.decorators import check_ctx_state
@@ -138,8 +138,7 @@ class LocalVArrayAdapter(LocalAdapterMixin[VArray], BaseVArrayAdapter[Path]):
           ``write_lock_timeout`` of the client
         :param token: token of the write operation
         :returns: the same instance, once its files are created
-        :raises DekerArrayError: if the varray file already exists
-        :raises DekerValidationError: if a varray with the same primary attributes exists
+        :raises DekerArrayAlreadyExistsError: if a varray with the same primary attributes or the same id exists
         """
         check(token)
         return self._create_on_disk(array, timeout=timeout, token=token)
@@ -194,6 +193,7 @@ class LocalVArrayAdapter(LocalAdapterMixin[VArray], BaseVArrayAdapter[Path]):
         :param array: VArray instance or the path to its main file
         :returns: VArray metadata
         :raises DekerInstanceNotExistsError: if the file is gone
+        :raises DekerCollectionNotExistsError: if the collection is deleted
         :raises DekerArrayError: if the file is not a json
         """
         filename = array if isinstance(array, Path) else self._get_main_path_to_file(array)
@@ -229,6 +229,7 @@ class LocalVArrayAdapter(LocalAdapterMixin[VArray], BaseVArrayAdapter[Path]):
         :param token: token of the write operation
         :raises DekerLockError: if the file is not released within the write lock timeout
         :raises DekerInstanceNotExistsError: if the file or its directory is gone, or the VArray is deleted meanwhile
+        :raises DekerCollectionNotExistsError: if the collection is deleted
         """
         check(token)
         filename = self._get_main_path_to_file(array)
@@ -254,7 +255,7 @@ class LocalVArrayAdapter(LocalAdapterMixin[VArray], BaseVArrayAdapter[Path]):
                 raise
             if not os.path.lexists(self._get_symlink_to_file(array)):
                 self._move_to_trash(filename)  # deleted meanwhile: the replaced file follows the VArray to the trash
-                raise DekerInstanceNotExistsError(f"{filename} doesn't exist")
+                raise_not_found(filename, self.collection_path.parent)
             array.custom_attributes = attributes
         except Exception as e:
             self.logger.exception(e)

@@ -23,8 +23,10 @@ from deker.arrays import Array, VArray
 from deker.client import Client
 from deker.collection import Collection
 from deker.errors import (
+    DekerArrayAlreadyExistsError,
     DekerArrayError,
     DekerArrayTypeError,
+    DekerCollectionNotExistsError,
     DekerInstanceNotExistsError,
     DekerLockError,
     DekerValidationError,
@@ -132,9 +134,12 @@ class TestArrayAdapter:
         file_path = paths.main / filename
         file_path.write_text("foreign")
         array_adapter = factory.get_array_adapter(coll_path, HDF5StorageAdapter)
-        with pytest.raises(DekerArrayError) as e:
+        with pytest.raises(DekerArrayAlreadyExistsError) as e:
             array_adapter.create(array, timeout=Sentinel, token=DefaultToken())
-        assert "already exists" in str(e.value)
+        assert isinstance(e.value, DekerArrayError)
+        assert isinstance(e.value, DekerValidationError)
+        assert str(e.value) == f"Array with id {array.id} already exists in collection {array.collection}"
+        assert str(root_path) not in str(e.value)
         assert file_path.read_text() == "foreign"  # refused in one step, never opened for writing
         assert not (paths.symlink / filename).exists()
 
@@ -1337,6 +1342,23 @@ class TestClearOfTheWholeArray:
             clear_whole(adapter, inserted_array)
         assert str(error.value) == f"{main} doesn't exist"
         assert not main.parent.exists()
+        mocker.stopall()
+        adapter.empty_trash(background=False)
+
+    def test_collection_gone_after_the_replace_is_a_collection_that_does_not_exist(
+        self, inserted_array: Array, mocker: MockerFixture
+    ):
+        """The collection is deleted while its Array is cleared: the clearing tells that the collection is gone."""
+        adapter = inserted_array._adapter
+        collection = adapter.collection_path
+        gone = trash_of(adapter) / "gone"
+        mocker.patch.object(os, "replace", side_effect=ReplaceThenMove(os.replace, collection, gone))
+        with pytest.raises(DekerCollectionNotExistsError) as error:
+            clear_whole(adapter, inserted_array)
+        assert type(error.value) is DekerCollectionNotExistsError
+        assert str(error.value) == f"Collection {collection.name} does not exist at this storage"
+        assert not collection.exists()
+        assert gone.is_dir()
         mocker.stopall()
         adapter.empty_trash(background=False)
 

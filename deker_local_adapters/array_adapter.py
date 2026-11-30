@@ -150,10 +150,10 @@ class LocalArrayAdapter(LocalAdapterMixin[Array], BaseArrayAdapter[Path]):
           ``write_lock_timeout`` of the client
         :param token: token of the write operation
         :returns: the same instance, once its files are created
-        :raises DekerArrayError: if the array file already exists
-        :raises DekerValidationError: if an array with the same primary attributes exists
-        :raises DekerInstanceNotExistsError: if its VArray does not exist, or the collection or the VArray is deleted
-          or cleared meanwhile; what was created is removed
+        :raises DekerArrayAlreadyExistsError: if an array with the same primary attributes or the same id exists
+        :raises DekerInstanceNotExistsError: if its VArray does not exist, or the VArray is deleted or the collection
+          cleared meanwhile; what was created is removed
+        :raises DekerCollectionNotExistsError: if the collection is deleted meanwhile; what was created is removed
         """
         check(token)
         # an Array of a VArray is created only while the VArray exists, its symlink is checked after the creation
@@ -189,6 +189,7 @@ class LocalArrayAdapter(LocalAdapterMixin[Array], BaseArrayAdapter[Path]):
         :returns: data within the bounds; a scalar for a single cell
         :raises DekerLockError: if a writer holds the file
         :raises DekerInstanceNotExistsError: if the file is gone
+        :raises DekerCollectionNotExistsError: if the collection is deleted
         """
         check(token)
         filename = self._get_main_path_to_file(array)
@@ -209,6 +210,7 @@ class LocalArrayAdapter(LocalAdapterMixin[Array], BaseArrayAdapter[Path]):
         :returns: array metadata
         :raises DekerLockError: if a writer holds the file
         :raises DekerInstanceNotExistsError: if the file is gone
+        :raises DekerCollectionNotExistsError: if the collection is deleted
         """
         filename = array if isinstance(array, Path) else self._get_main_path_to_file(array)
 
@@ -225,6 +227,7 @@ class LocalArrayAdapter(LocalAdapterMixin[Array], BaseArrayAdapter[Path]):
         :returns: the metadata; ``Sentinel`` if a writer is changing the file: it does not open (``OSError``), has
           no ``meta`` dataset while the custom attributes are replaced, or holds a cut JSON
         :raises DekerInstanceNotExistsError: if the file is gone
+        :raises DekerCollectionNotExistsError: if the collection is deleted
         """
         try:
             return self.storage_adapter.read_meta(path)
@@ -249,6 +252,7 @@ class LocalArrayAdapter(LocalAdapterMixin[Array], BaseArrayAdapter[Path]):
         :returns: array metadata
         :raises DekerLockError: if a writer still holds the file once ``write_lock_timeout`` of the client is over
         :raises DekerInstanceNotExistsError: if the file is gone
+        :raises DekerCollectionNotExistsError: if the collection is deleted
         :raises TokenCancelledError: if the cancellation scope is cancelled while the read is tried again
         :raises DekerArrayError: if nobody writes the file and it has no ``meta`` dataset; any other error of the
           read of a broken file goes out as the storage adapter raises it
@@ -287,9 +291,10 @@ class LocalArrayAdapter(LocalAdapterMixin[Array], BaseArrayAdapter[Path]):
         :param token: token of the write operation
         :raises DekerArrayError: if the data is ``None``
         :raises DekerArrayTypeError: if the data does not fit the dtype of the array
-        :raises IndexError: if the data does not fit the shape of the bounds
+        :raises DekerIndexError: if the data does not fit the shape of the bounds
         :raises DekerLockError: if the file is not released within the write lock timeout
         :raises DekerInstanceNotExistsError: if the file is gone
+        :raises DekerCollectionNotExistsError: if the collection is deleted
         """
         check(token)
         filename = self._get_main_path_to_file(array)
@@ -327,6 +332,7 @@ class LocalArrayAdapter(LocalAdapterMixin[Array], BaseArrayAdapter[Path]):
         :param token: token of the write operation
         :raises DekerLockError: if the file is not released within the write lock timeout
         :raises DekerInstanceNotExistsError: if the file is gone
+        :raises DekerCollectionNotExistsError: if the collection is deleted
         """
         check(token)
         filename = self._get_main_path_to_file(array)
@@ -370,6 +376,7 @@ class LocalArrayAdapter(LocalAdapterMixin[Array], BaseArrayAdapter[Path]):
         :param token: token of the write operation
         :raises DekerLockError: if another full clearing or the writer does not release the Array within the timeout
         :raises DekerInstanceNotExistsError: if the Array is deleted, also while it is cleared
+        :raises DekerCollectionNotExistsError: if the collection is deleted
         """
         check(token)
         filename = self._get_main_path_to_file(array)
@@ -389,7 +396,7 @@ class LocalArrayAdapter(LocalAdapterMixin[Array], BaseArrayAdapter[Path]):
             raise
         if not os.path.lexists(self._get_symlink_to_file(array)):
             self._move_to_trash(filename)  # deleted meanwhile: the new file follows the Array to the trash
-            raise DekerInstanceNotExistsError(f"{filename} doesn't exist")
+            raise_not_found(filename, collections)
 
     @WriteArrayLock()
     def _clear_part(self, array: Array, bounds: Slice, *, timeout: int | SentinelType, token: AbstractToken) -> None:
@@ -403,6 +410,7 @@ class LocalArrayAdapter(LocalAdapterMixin[Array], BaseArrayAdapter[Path]):
         :param token: token of the write operation
         :raises DekerLockError: if the file is not released within the write lock timeout
         :raises DekerInstanceNotExistsError: if the file is gone
+        :raises DekerCollectionNotExistsError: if the collection is deleted
         """
         check(token)
         filename = self._get_main_path_to_file(array)
@@ -447,6 +455,7 @@ class LocalArrayAdapter(LocalAdapterMixin[Array], BaseArrayAdapter[Path]):
         :param token: token of the write operation
         :raises DekerLockError: if the file is not released within the timeout
         :raises DekerInstanceNotExistsError: if the Array is deleted, also while it is cleared
+        :raises DekerCollectionNotExistsError: if the collection is deleted
         :raises DekerTrashError: if something in the trash is not removed; not with ``background``
         """
         check(token)

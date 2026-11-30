@@ -6,6 +6,7 @@ import warnings
 
 from concurrent.futures import ThreadPoolExecutor
 from concurrent.futures import TimeoutError as FutureTimeoutError
+from datetime import datetime, timedelta, timezone
 from functools import partial
 from pathlib import Path
 from threading import Event
@@ -17,9 +18,17 @@ from cantok import DefaultToken
 from deker.arrays import Array, VArray
 from deker.client import Client
 from deker.collection import Collection
-from deker.errors import DekerFilterError, DekerInstanceNotExistsError, DekerLockError, DekerValidationError
+from deker.errors import (
+    DekerArrayAlreadyExistsError,
+    DekerArrayError,
+    DekerCollectionNotExistsError,
+    DekerFilterError,
+    DekerInstanceNotExistsError,
+    DekerLockError,
+    DekerValidationError,
+)
 from deker.flock import Flock
-from deker.schemas import ArraySchema, AttributeSchema
+from deker.schemas import ArraySchema, AttributeSchema, DimensionSchema, VArraySchema
 from deker.tools import get_paths
 from deker.tools.path import get_symlink_path
 from deker.types.private.classes import Paths
@@ -44,10 +53,10 @@ class HeldCheck:
         self.inside = Event()
         self.go = Event()
 
-    def __call__(self, file: Path) -> None:
+    def __call__(self, array: Array | VArray, file: Path) -> None:
         self.inside.set()
         assert self.go.wait(10)
-        self.original(file)
+        self.original(array, file)
 
 
 def twin(array: Array | VArray) -> Array | VArray:
@@ -463,7 +472,7 @@ class TestSymlinkDirectoryLock:
                 second.result(timeout=0.5)  # the directory is held by the first creator
             held.go.set()
             assert first.result(timeout=10) is array
-            with pytest.raises(DekerValidationError):
+            with pytest.raises(DekerArrayAlreadyExistsError):
                 second.result(timeout=10)
         paths = get_paths(array, adapter.collection_path)
         assert os.listdir(paths.symlink) == [array.id + adapter.file_ext]
@@ -496,10 +505,127 @@ class TestSymlinkDirectoryLock:
         array = request.getfixturevalue(array_)
         adapter = array._adapter
         adapter.create(array, timeout=Sentinel, token=DefaultToken())
-        with pytest.raises(DekerValidationError):
+        with pytest.raises(DekerArrayAlreadyExistsError):
             adapter.create(twin(array), timeout=Sentinel, token=DefaultToken())
         with Flock(get_paths(array, adapter.collection_path).symlink):
             pass
+
+
+@pytest.mark.parametrize("array_", ["array_with_attributes", "varray_with_attributes"])
+class TestArrayThatExistsAlready:
+    """A (V)Array with the primary attributes of an existing one is refused as an array that exists already."""
+
+    def test_second_creation_is_refused(self, array_: str, request, mocker: MockerFixture):
+        """The text names the primary attributes and the collection, never a path; the internal log keeps the path."""
+        array = request.getfixturevalue(array_)
+        adapter = array._adapter
+        adapter.create(array, timeout=Sentinel, token=DefaultToken())
+        other = twin(array)
+        paths = get_paths(other, adapter.collection_path)
+        filename = other.id + adapter.file_ext
+        warning = mocker.spy(adapter.logger, "warning")
+        with pytest.raises(DekerArrayAlreadyExistsError) as error:
+            adapter.create(other, timeout=Sentinel, token=DefaultToken())
+        assert type(error.value) is DekerArrayAlreadyExistsError
+        assert str(error.value) == (
+            f"{type(array).__name__} with primary attributes {{'primary_attribute': 3}} already exists "
+            f"in collection {array.collection}"
+        )
+        assert str(adapter.collection_path.parent.parent) not in str(error.value)
+        warning.assert_called_once_with("File %s already exists", (paths.symlink / filename).resolve())
+        assert not (paths.main / filename).exists()
+        assert os.listdir(paths.symlink) == [array.id + adapter.file_ext]
+
+    @pytest.mark.parametrize("value", [pytest.param(3, id="same-primary-attributes"), pytest.param(4, id="other")])
+    def test_same_id_is_refused(self, array_: str, request, value: int):
+        """The same id: the same error, an array error too; the primary attributes, when the same, are named first."""
+        array = request.getfixturevalue(array_)
+        collection = array._collection
+        first = collection.create({"primary_attribute": 3}, dict(array.custom_attributes))
+        with pytest.raises(DekerArrayAlreadyExistsError) as error:
+            collection.create({"primary_attribute": value}, dict(array.custom_attributes), first.id)
+        assert isinstance(error.value, DekerArrayError)
+        assert isinstance(error.value, DekerValidationError)
+        found = f"id {first.id}" if value == 4 else "primary attributes {'primary_attribute': 3}"
+        assert str(error.value) == f"{type(first).__name__} with {found} already exists in collection {collection.name}"
+        assert str(array._adapter.collection_path.parent.parent) not in str(error.value)
+        assert [found.id for found in collection] == [first.id]
+        assert first.primary_attributes == {"primary_attribute": 3}
+
+    @pytest.mark.parametrize(
+        ("value", "refused"), [pytest.param(3, True, id="same primary attributes"), pytest.param(4, False, id="other")]
+    )
+    def test_creation_through_the_collection(self, array_: str, request, value: int, refused: bool):
+        array = request.getfixturevalue(array_)
+        collection = array._collection
+        first = collection.create({"primary_attribute": 3}, dict(array.custom_attributes))
+        if refused:
+            with pytest.raises(DekerArrayAlreadyExistsError) as error:
+                collection.create({"primary_attribute": value}, dict(array.custom_attributes))
+            assert str(error.value) == (
+                f"{type(first).__name__} with primary attributes {{'primary_attribute': 3}} already exists "
+                f"in collection {collection.name}"
+            )
+            assert [found.id for found in collection] == [first.id]
+        else:
+            second = collection.create({"primary_attribute": value}, dict(array.custom_attributes))
+            assert sorted(found.id for found in collection) == sorted([first.id, second.id])
+
+    @pytest.mark.parametrize("filled", [False, True], ids=["empty", "taken"])
+    def test_check_of_the_symlink_directory(self, array_: str, request, filled: bool):
+        array = request.getfixturevalue(array_)
+        adapter = array._adapter
+        directory = adapter.collection_path / "symlinks-of-the-test"
+        directory.mkdir()
+        if filled:
+            (directory / "existing.hdf5").write_text("x")
+        file = directory / "new.hdf5"
+        if filled:
+            with pytest.raises(DekerArrayAlreadyExistsError) as error:
+                adapter.check_symlink_existence(array, file)
+            assert str(error.value) == (
+                f"{type(array).__name__} with primary attributes {{'primary_attribute': 3}} already exists "
+                f"in collection {array.collection}"
+            )
+        else:
+            assert adapter.check_symlink_existence(array, file) is None
+
+
+START = datetime(2024, 1, 1, 6, tzinfo=timezone(timedelta(hours=2)))
+
+
+@pytest.mark.parametrize("schema_class", [ArraySchema, VArraySchema])
+@pytest.mark.parametrize(
+    "given",
+    [
+        pytest.param({"level": 850, "dt": START, "name": "gfs", "point": (1, 2.5)}, id="schema-order"),
+        pytest.param({"point": (1, 2.5), "name": "gfs", "dt": START, "level": 850}, id="other-order"),
+        pytest.param(
+            {"level": 850, "dt": START.astimezone(timezone.utc), "name": "gfs", "point": (1, 2.5)}, id="utc-date"
+        ),
+    ],
+)
+def test_text_of_the_primary_attributes(own_client: Client, schema_class: type, given: dict):
+    """The primary attributes are listed in the order of the schema whatever the order given; a datetime is ISO."""
+    attributes = [
+        AttributeSchema(name="level", dtype=int, primary=True),
+        AttributeSchema(name="dt", dtype=datetime, primary=True),
+        AttributeSchema(name="name", dtype=str, primary=True),
+        AttributeSchema(name="point", dtype=tuple, primary=True),
+    ]
+    dimensions = [DimensionSchema(name="x", size=4)]
+    grid = {"vgrid": [2]} if schema_class is VArraySchema else {}
+    schema = schema_class(dtype=float, dimensions=dimensions, attributes=attributes, **grid)
+    collection = own_client.create_collection("text", schema)
+    collection.create({"level": 850, "dt": START, "name": "gfs", "point": (1, 2.5)})
+    with pytest.raises(DekerArrayAlreadyExistsError) as error:
+        collection.create(given)
+    kind = "VArray" if schema_class is VArraySchema else "Array"
+    assert str(error.value) == (
+        f"{kind} with primary attributes "
+        "{'level': 850, 'dt': '2024-01-01T04:00:00+00:00', 'name': 'gfs', 'point': (1, 2.5)} "
+        "already exists in collection text"
+    )
 
 
 class TestGetIdByPrimaryAttributes:
@@ -691,8 +817,121 @@ class MoveAwayOnFirstRead:
         return self.method(adapter, path)
 
 
+class RaiseOnFirstRead:
+    """Stand for ``read_meta`` of an adapter class: the first call raises the error, every other call reads.
+
+    :param method: the real method
+    :param error: the error of the first call
+    """
+
+    def __init__(self, method, error: Exception) -> None:
+        self.method = method
+        self.error = error
+        self.calls = 0
+
+    def __call__(self, adapter, path: Path):
+        self.calls += 1
+        if self.calls == 1:
+            raise self.error
+        return self.method(adapter, path)
+
+
+class MoveTheCollectionAwayOnFirstRead:
+    """Stand for ``read_meta`` of an adapter class: the first call moves the directory of the collection away first,
+    as its deletion meanwhile does; every call does the real work then.
+
+    :param method: the real method
+    :param collection: the directory of the collection
+    :param target: where it goes
+    """
+
+    def __init__(self, method, collection: Path, target: Path) -> None:
+        self.method = method
+        self.collection = collection
+        self.target = target
+        self.calls = 0
+
+    def __call__(self, adapter, path: Path):
+        self.calls += 1
+        if self.calls == 1:
+            self.collection.rename(self.target)
+        return self.method(adapter, path)
+
+
+# what a read of the metadata may raise, and whether the lookups take it for an array gone meanwhile
+READ_ERRORS = [
+    pytest.param(DekerInstanceNotExistsError("gone"), True, id="array-not-existing"),
+    pytest.param(DekerCollectionNotExistsError("gone"), True, id="collection-not-existing"),
+    pytest.param(DekerLockError("held"), False, id="another-error"),
+]
+
+
+def lookup_arguments(array: Array | VArray) -> tuple:
+    """Give the arguments of ``get_by_id`` after the id.
+
+    :param array: the Array or the VArray looked up
+    :returns: the collection, the Arrays adapter and the VArrays adapter
+    """
+    if isinstance(array, VArray):
+        return array._VArray__collection, array._VArray__array_adapter, array._adapter
+    return array._Array__collection, array._adapter, None
+
+
 class TestArrayWhoseFileIsGone:
     """An Array or a VArray whose main file is gone does not exist: it is deleted, not found, skipped by the walk."""
+
+    @pytest.mark.parametrize("array_", ["inserted_array", "inserted_varray"])
+    @pytest.mark.parametrize(("error", "gone"), READ_ERRORS)
+    def test_get_by_id_tells_what_is_gone_from_other_errors(
+        self, request, mocker: MockerFixture, array_: str, error: Exception, gone: bool
+    ):
+        array = request.getfixturevalue(array_)
+        adapter = array._adapter
+        read = RaiseOnFirstRead(type(adapter).read_meta, error)
+        mocker.patch.object(type(adapter), "read_meta", autospec=True, side_effect=read)
+        if gone:
+            assert adapter.get_by_id(array.id, *lookup_arguments(array)) is None
+        else:
+            with pytest.raises(type(error)) as raised:
+                adapter.get_by_id(array.id, *lookup_arguments(array))
+            assert raised.value is error
+        assert read.calls == 1
+
+    @pytest.mark.parametrize("collection_", ["array_collection", "varray_collection"])
+    @pytest.mark.parametrize(("error", "gone"), READ_ERRORS)
+    def test_walk_tells_what_is_gone_from_other_errors(
+        self, request, mocker: MockerFixture, collection_: str, error: Exception, gone: bool
+    ):
+        collection: Collection = request.getfixturevalue(collection_)
+        arrays = [collection.create() for _ in range(2)]
+        adapter = arrays[0]._adapter
+        read = RaiseOnFirstRead(type(adapter).read_meta, error)
+        mocker.patch.object(type(adapter), "read_meta", autospec=True, side_effect=read)
+        if gone:
+            assert len(list(adapter)) == 1
+            assert read.calls == 2
+        else:
+            with pytest.raises(type(error)) as raised:
+                list(adapter)
+            assert raised.value is error
+            assert read.calls == 1
+
+    @pytest.mark.parametrize("array_", ["inserted_array", "inserted_varray"])
+    def test_get_by_id_in_a_collection_deleted_meanwhile(
+        self, request, tmp_path: Path, mocker: MockerFixture, array_: str
+    ):
+        """The file is there when it is looked for and its collection is gone when it is read: nothing is found."""
+        array = request.getfixturevalue(array_)
+        adapter = array._adapter
+        collection = adapter.collection_path
+        read = MoveTheCollectionAwayOnFirstRead(type(adapter).read_meta, collection, tmp_path / "away")
+        mocker.patch.object(type(adapter), "read_meta", autospec=True, side_effect=read)
+        try:
+            assert adapter.get_by_id(array.id, *lookup_arguments(array)) is None
+            assert read.calls == 1
+            assert not collection.exists()
+        finally:
+            (tmp_path / "away").rename(collection)
 
     @pytest.mark.parametrize("array_", ["inserted_array", "inserted_varray"])
     @pytest.mark.parametrize("gone", ["nothing", "file", "file-and-directory"])
@@ -1013,9 +1252,10 @@ class TestCreatorMeetsTheDeletionOfTheCollection:
         if gone is None:
             assert adapter.create(array, timeout=Sentinel, token=DefaultToken()) is array
         else:
-            with pytest.raises(DekerInstanceNotExistsError) as error:
+            with pytest.raises(DekerCollectionNotExistsError) as error:
                 adapter.create(array, timeout=Sentinel, token=DefaultToken())
-            assert str(error.value) == f"{gone_path(gone, array)} doesn't exist"
+            assert type(error.value) is DekerCollectionNotExistsError
+            assert str(error.value) == f"Collection {collection.name} does not exist at this storage"
         assert hook.done
         assert not collection.exists()
         (hidden,) = trash.iterdir()  # the directory of the collection, nothing else
@@ -1146,20 +1386,20 @@ class TestCreatorChecksItsFiles:
         assert not os.path.lexists(main)
         assert not os.path.lexists(symlink)
 
-    def test_symlink_directory_gone_before_its_lock_is_not_existing(
-        self, local_array_adapter: LocalArrayAdapter, tmp_path
-    ):
-        directory = tmp_path / "gone"
+    def test_symlink_directory_gone_before_its_lock_is_not_existing(self, local_array_adapter: LocalArrayAdapter):
+        """The directory is gone, its collection is there: the (V)Array does not exist."""
+        directory = local_array_adapter.collection_path / "gone"
         with pytest.raises(DekerInstanceNotExistsError) as error:
             local_array_adapter._lock_symlink_directory(directory, timeout=Sentinel, token=DefaultToken())
         assert str(error.value) == f"{directory} doesn't exist"
 
     def test_symlink_directory_gone_before_its_check_is_not_existing(
-        self, local_array_adapter: LocalArrayAdapter, tmp_path
+        self, local_array_adapter: LocalArrayAdapter, array: Array
     ):
-        directory = tmp_path / "gone"
+        """The directory is gone, its collection is there: the (V)Array does not exist."""
+        directory = local_array_adapter.collection_path / "gone"
         with pytest.raises(DekerInstanceNotExistsError) as error:
-            local_array_adapter.check_symlink_existence(directory / "array.hdf5")
+            local_array_adapter.check_symlink_existence(array, directory / "array.hdf5")
         assert str(error.value) == f"{directory} doesn't exist"
 
 
@@ -1276,7 +1516,7 @@ class TestNotFoundTellsAMissingStorageFromAMissingFile:
         missing = Missing(adapter.collection_path.parent, storage_gone)
         file = adapter.collection_path / adapter.symlinks_dir / "absent" / "file.hdf5"
         missing.take_away()
-        check_not_found(lambda: adapter.check_symlink_existence(file), missing, f"{file.parent} doesn't exist")
+        check_not_found(lambda: adapter.check_symlink_existence(array, file), missing, f"{file.parent} doesn't exist")
 
     @pytest.mark.parametrize("storage_gone", STORAGE_GONE)
     def test_symlink_directory_not_found_by_its_lock(self, array: Array, storage_gone: bool):

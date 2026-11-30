@@ -50,6 +50,33 @@ P = ParamSpec("P")
 R = TypeVar("R")
 
 
+def _count_trash_failure(error: OSError, *, trash: Path, failures: list[str]) -> None:
+    """Count what is not removed or listed, unless it is gone already or keeps something not removed.
+
+    :param error: the error of the removal or of the listing
+    :param trash: the trash directory of the storage
+    :param failures: the reasons of what is not removed so far, the reason of ``error`` is added there
+    """
+    if error.filename == str(trash):  # the trash itself is not listed
+        check_storage_directory(trash)
+    if error.errno not in (errno.ENOENT, errno.ENOTEMPTY):
+        failures.append(str(error.strerror))
+
+
+def _remove_from_trash(function: Callable[[str], None], path: str, *, trash: Path, failures: list[str]) -> None:
+    """Remove a file, a symlink or an empty directory.
+
+    :param function: ``os.unlink`` or ``os.rmdir``
+    :param path: what to remove
+    :param trash: the trash directory of the storage
+    :param failures: the reasons of what is not removed so far, the reason of an error of the removal is added there
+    """
+    try:
+        function(path)
+    except OSError as error:
+        _count_trash_failure(error, trash=trash, failures=failures)
+
+
 def empty_trash_directory(trash: Path, *, background: bool, logger: logging.Logger) -> None:
     """Remove everything that lies in the trash of the storage; the trash itself stays.
 
@@ -68,34 +95,13 @@ def empty_trash_directory(trash: Path, *, background: bool, logger: logging.Logg
         threading.Thread(target=_empty_trash_in_background, args=(trash, logger), daemon=True).start()
         return
     failures: list[str] = []
-
-    def fail(error: OSError) -> None:
-        """Count what is not removed or listed, unless it is gone already or keeps something not removed.
-
-        :param error: the error of the removal or of the listing
-        """
-        if error.filename == str(trash):  # the trash itself is not listed
-            check_storage_directory(trash)
-        if error.errno not in (errno.ENOENT, errno.ENOTEMPTY):
-            failures.append(str(error.strerror))
-
-    def remove(function: Callable[[str], None], path: str) -> None:
-        """Remove a file, a symlink or an empty directory.
-
-        :param function: ``os.unlink`` or ``os.rmdir``
-        :param path: what to remove
-        """
-        try:
-            function(path)
-        except OSError as error:
-            fail(error)
-
+    fail = partial(_count_trash_failure, trash=trash, failures=failures)
     for root, directories, files in os.walk(str(trash), topdown=False, onerror=fail):
         for name in files:
-            remove(os.unlink, os.path.join(root, name))
+            _remove_from_trash(os.unlink, os.path.join(root, name), trash=trash, failures=failures)
         for name in directories:  # a symlink to a directory is listed here and not walked
             path = os.path.join(root, name)
-            remove(os.unlink if os.path.islink(path) else os.rmdir, path)
+            _remove_from_trash(os.unlink if os.path.islink(path) else os.rmdir, path, trash=trash, failures=failures)
     if failures:
         raise DekerTrashError(
             f"The trash of the storage is not emptied: {len(failures)} files are not removed from {trash}. "
@@ -165,6 +171,7 @@ def link_to_trash(path: Path, trash: Path, collections: Path) -> None:
     :param trash: the trash directory of the storage
     :param collections: the collections directory of the storage
     :raises DekerInstanceNotExistsError: if the file does not exist
+    :raises DekerCollectionNotExistsError: if the collection is deleted
     :raises DekerCriticalError: if the trash or the collections directory of the storage does not exist
     """
     try:

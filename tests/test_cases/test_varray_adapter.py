@@ -13,7 +13,13 @@ from cantok import DefaultToken, SimpleToken
 from deker.arrays import VArray
 from deker.client import Client
 from deker.collection import Collection
-from deker.errors import DekerArrayError, DekerInstanceNotExistsError, DekerValidationError
+from deker.errors import (
+    DekerArrayAlreadyExistsError,
+    DekerArrayError,
+    DekerCollectionNotExistsError,
+    DekerInstanceNotExistsError,
+    DekerValidationError,
+)
 from deker.schemas import AttributeSchema, DimensionSchema, VArraySchema
 from deker.tools import get_paths
 from deker.tools.path import is_temporary_path
@@ -171,6 +177,26 @@ class SymlinkGoneAfterTheReplace:
         return getattr(os, name)
 
 
+class CollectionGoneAfterTheReplace:
+    """Stand for the ``os`` module of the VArray adapter: once the json file is replaced, the directory of the
+    collection is gone, as the deletion of the collection does meanwhile.
+
+    :param collection: the directory of the collection
+    :param target: where it goes
+    """
+
+    def __init__(self, collection: Path, target: Path) -> None:
+        self.collection = collection
+        self.target = target
+
+    def replace(self, source, target) -> None:
+        os.replace(source, target)
+        os.rename(self.collection, self.target)
+
+    def __getattr__(self, name: str):
+        return getattr(os, name)
+
+
 class TestVArrayAdapterMethods:
     def test_varray_adapter_init(self, array_collection, ctx, executor):
         adapter = LocalVArrayAdapter(array_collection.path, ctx, HDF5StorageAdapter, executor)
@@ -185,11 +211,15 @@ class TestVArrayAdapterMethods:
         array = find.first()
         assert array is not None
 
-    def test_varray_adapter_create_varray_fail_on_file_exists(self, varray: VArray):
+    def test_varray_adapter_create_varray_fail_on_file_exists(self, varray: VArray, root_path):
         adapter = varray._adapter
         adapter.create(varray, timeout=Sentinel, token=DefaultToken())
-        with pytest.raises(DekerArrayError):
-            assert adapter.create(varray, timeout=Sentinel, token=DefaultToken())
+        with pytest.raises(DekerArrayAlreadyExistsError) as e:
+            adapter.create(varray, timeout=Sentinel, token=DefaultToken())
+        assert isinstance(e.value, DekerArrayError)
+        assert isinstance(e.value, DekerValidationError)
+        assert str(e.value) == f"VArray with id {varray.id} already exists in collection {varray.collection}"
+        assert str(root_path) not in str(e.value)
 
     def test_varray_adapter_leaves_a_foreign_main_file_untouched(self, varray: VArray):
         adapter = varray._adapter
@@ -197,9 +227,9 @@ class TestVArrayAdapterMethods:
         paths.create(adapter.collection_path)
         filename = varray.id + adapter.file_ext
         (paths.main / filename).write_text("foreign")
-        with pytest.raises(DekerArrayError) as e:
+        with pytest.raises(DekerArrayAlreadyExistsError) as e:
             adapter.create(varray, timeout=Sentinel, token=DefaultToken())
-        assert "already exists" in str(e.value)
+        assert str(e.value) == f"VArray with id {varray.id} already exists in collection {varray.collection}"
         assert (paths.main / filename).read_text() == "foreign"
         assert not (paths.symlink / filename).exists()
 
@@ -789,3 +819,18 @@ class TestNotFoundTellsAMissingStorageFromAMissingFile:
             assert json.loads(moved.read_text())["id"] == varray.id
             own_client.empty_trash()
         assert list(trash.iterdir()) == []
+
+    def test_collection_gone_after_the_replace_by_the_update(
+        self, varray: VArray, tmp_path: Path, mocker: MockerFixture
+    ):
+        """The collection is deleted while the json file is replaced: the update tells that the collection is gone."""
+        adapter = varray._adapter
+        collection = adapter.collection_path
+        stand = CollectionGoneAfterTheReplace(collection, tmp_path / "away")
+        mocker.patch.object(deker_local_adapters.varray_adapter, "os", stand)
+        with pytest.raises(DekerCollectionNotExistsError) as error:
+            adapter.update_meta_custom_attributes(varray, {}, timeout=Sentinel, token=DefaultToken())
+        assert type(error.value) is DekerCollectionNotExistsError
+        assert str(error.value) == f"Collection {collection.name} does not exist at this storage"
+        assert not collection.exists()
+        assert (tmp_path / "away").is_dir()
