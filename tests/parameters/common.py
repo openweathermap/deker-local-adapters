@@ -5,7 +5,6 @@ from typing import Union
 
 import numpy
 
-
 INTEG = random.randint(1, 25)
 NumericDtypes = [
     int,
@@ -32,7 +31,7 @@ NumericDtypes = [
 def random_string() -> str:
     """Get random string with length from 1 to 20."""
     strings = (digits + ascii_letters + punctuation).replace("/", "").replace("\\", "").replace("$", "")
-    return "".join((random.choice(strings) for _ in range(random.randint(5, 20))))
+    return "".join(random.choice(strings) for _ in range(random.randint(5, 20)))
 
 
 def _random_positive_int() -> int:

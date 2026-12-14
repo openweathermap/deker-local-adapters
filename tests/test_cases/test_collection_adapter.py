@@ -124,7 +124,7 @@ class TestCollectionAdapter:
         col_from_dict = None
 
         try:
-            schema["schema"].update(**splitter)
+            schema["schema"].update(**splitter)  # type: ignore
             col_from_dict = client.collection_from_dict(schema)
             assert col_from_dict
             assert col_from_dict.name == schema["name"]
