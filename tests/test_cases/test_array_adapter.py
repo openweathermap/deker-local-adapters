@@ -1,6 +1,7 @@
 import json
 import os
 
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -13,12 +14,79 @@ import pytest
 from deker.arrays import Array
 from deker.client import Client
 from deker.collection import Collection
+from deker.ctx import CTX
 from deker.errors import DekerArrayError, DekerArrayTypeError, DekerValidationError
 from deker.schemas import ArraySchema, DimensionSchema
 from deker.tools import get_paths
+from pytest_mock import MockerFixture
 
 from deker_local_adapters import AdaptersFactory, LocalArrayAdapter
 from deker_local_adapters.storage_adapters.hdf5.hdf5_storage_adapter import HDF5StorageAdapter
+
+CLEAR_SHAPE = (4, 5)
+CLEAR = "clear"
+FILL = "fill"
+
+
+@pytest.fixture(params=[float, int])
+def filled_array(request: pytest.FixtureRequest, client: Client) -> Array:
+    """Returns an Array of float or integer dtype with every cell written.
+
+    No cell holds the fill value of the Array.
+
+    :param request: pytest request with the dtype of the Array
+    :param client: Client object
+    """
+    schema = ArraySchema(
+        dtype=request.param,
+        dimensions=[
+            DimensionSchema(name="y", size=CLEAR_SHAPE[0]),
+            DimensionSchema(name="x", size=CLEAR_SHAPE[1]),
+        ],
+    )
+    collection = client.create_collection("clear_" + request.param.__name__, schema=schema)
+    array = collection.create()
+    array[:].update(np.arange(1, 21, dtype=request.param).reshape(CLEAR_SHAPE))
+    yield array
+    collection.delete()
+
+
+def array_file(array: Array) -> Path:
+    """Returns the path to the hdf5 file of the Array.
+
+    :param array: Array object
+    """
+    paths = get_paths(array, array._adapter.collection_path)
+    return paths.main / (array.id + array._adapter.file_ext)
+
+
+def count_fill_values(data: np.ndarray, fill_value: Any) -> int:
+    """Returns the number of cells holding the fill value.
+
+    :param data: data to look through
+    :param fill_value: fill value of the Array
+    """
+    if np.isnan(fill_value):
+        return int(np.count_nonzero(np.isnan(data)))
+    return int(np.count_nonzero(data == fill_value))
+
+
+def apply_operations(array: Array, operations: list) -> np.ndarray:
+    """Clears and updates parts of the Array one after another and returns the data expected in it.
+
+    :param array: Array to change
+    :param operations: pairs of bounds and action: CLEAR, FILL to write fill values or a number to write
+    """
+    expected = array[:].read()
+    for bounds, action in operations:
+        if action == CLEAR:
+            array[bounds].clear()
+            expected[bounds] = array.fill_value
+            continue
+        value = array.fill_value if action == FILL else action
+        expected[bounds] = value
+        array[bounds].update(expected[bounds])
+    return expected
 
 
 class TestArrayAdapter:
@@ -319,6 +387,243 @@ class TestArrayAdapter:
             ds = f.get("data")
             assert ds is None
 
+    @pytest.mark.parametrize(
+        "clears",
+        [
+            pytest.param([np.index_exp[0:2]], id="one part once"),
+            pytest.param([np.index_exp[0:2]] * 2, id="same part twice"),
+            pytest.param([np.index_exp[0:2]] * 3, id="same part three times"),
+            pytest.param([np.index_exp[0:3]] * 2, id="larger part twice"),
+            pytest.param([np.index_exp[:, 0:3]] * 2, id="same columns twice"),
+            pytest.param([np.index_exp[0, 0]] * 21, id="one cell more times than the Array has cells"),
+            pytest.param([np.index_exp[0:2], np.index_exp[1:3], np.index_exp[0:3]], id="overlapping parts"),
+            pytest.param([np.index_exp[0:2], np.index_exp[:, 0:3], np.index_exp[0:2, 0:3]], id="crossing parts"),
+        ],
+    )
+    def test_array_adapter_clear_keeps_data_outside_cleared_parts(self, filled_array: Array, clears: list):
+        """Tests that clearing parts of an Array never touches the cells outside them.
+
+        :param filled_array: Array with every cell written
+        :param clears: bounds to clear one after another
+        """
+        expected = filled_array[:].read()
+        for bounds in clears:
+            filled_array[bounds].clear()
+            expected[bounds] = filled_array.fill_value
+
+        assert np.array_equal(filled_array[:].read(), expected, equal_nan=True)
+        with h5py.File(array_file(filled_array)) as f:
+            assert np.array_equal(f["data"][:], expected, equal_nan=True)
+            assert f["empty_cells"][()] == count_fill_values(expected, filled_array.fill_value)
+
+    @pytest.mark.parametrize(
+        "clears",
+        [
+            pytest.param([np.index_exp[:]], id="whole Array"),
+            pytest.param([np.index_exp[0:2], np.index_exp[2:4]], id="two halves"),
+            pytest.param([np.index_exp[0:2], np.index_exp[0:2], np.index_exp[2:4]], id="first half twice"),
+            pytest.param([np.index_exp[0:3], np.index_exp[1:4]], id="overlapping parts"),
+            pytest.param([np.index_exp[:, 0:2], np.index_exp[:, 2:5]], id="columns"),
+        ],
+    )
+    def test_array_adapter_clear_of_every_cell_removes_data(self, filled_array: Array, clears: list):
+        """Tests that data is removed from the file once every cell of an Array is cleared.
+
+        :param filled_array: Array with every cell written
+        :param clears: bounds to clear one after another, covering the whole Array
+        """
+        for bounds in clears:
+            filled_array[bounds].clear()
+
+        result = filled_array[:].read()
+        assert count_fill_values(result, filled_array.fill_value) == result.size
+        with h5py.File(array_file(filled_array)) as f:
+            assert f.get("data") is None
+            assert f["empty_cells"][()] == result.size
+
+    @pytest.mark.parametrize(
+        "stored_empty_cells",
+        [
+            pytest.param(10, id="half of the Array"),
+            pytest.param(19, id="one cell less than the Array"),
+            pytest.param(20, id="the whole Array"),
+            pytest.param(30, id="more than the Array"),
+        ],
+    )
+    def test_array_adapter_clear_keeps_data_with_overstated_empty_cells(
+        self, filled_array: Array, stored_empty_cells: int
+    ):
+        """Tests that a part clear keeps the other cells when the file overstates its empty cells.
+
+        :param filled_array: Array with every cell written
+        :param stored_empty_cells: number of empty cells stored in the file, while no cell is really empty
+        """
+        with h5py.File(array_file(filled_array), "r+") as f:
+            f["empty_cells"][()] = stored_empty_cells
+        expected = filled_array[:].read()
+        bounds = np.index_exp[0:2]
+
+        filled_array[bounds].clear()
+        expected[bounds] = filled_array.fill_value
+
+        assert np.array_equal(filled_array[:].read(), expected, equal_nan=True)
+        with h5py.File(array_file(filled_array)) as f:
+            assert np.array_equal(f["data"][:], expected, equal_nan=True)
+            assert f["empty_cells"][()] < expected.size
+
+    @pytest.mark.parametrize(
+        "operations",
+        [
+            pytest.param([(np.index_exp[0:2], 7)], id="write numbers over written part"),
+            pytest.param([(np.index_exp[0:2], FILL)], id="write fill values into part"),
+            pytest.param([(np.index_exp[0:2], FILL)] * 2, id="write fill values into same part twice"),
+            pytest.param([(np.index_exp[0, 0], FILL)] * 21, id="write fill value into one cell many times"),
+            pytest.param(
+                [(np.index_exp[0:2], FILL), (np.index_exp[0:2], CLEAR)], id="write fill values, clear same part"
+            ),
+            pytest.param(
+                [(np.index_exp[0:2], FILL), (np.index_exp[1:3], CLEAR)], id="write fill values, clear overlap"
+            ),
+            pytest.param(
+                [(np.index_exp[0:2], CLEAR), (np.index_exp[0:2], FILL)], id="clear part, write fill values into it"
+            ),
+            pytest.param(
+                [(np.index_exp[0:2], CLEAR), (np.index_exp[1:3], FILL)], id="clear part, write fill values overlap"
+            ),
+            pytest.param(
+                [(np.index_exp[0:2], CLEAR), (np.index_exp[0:2], 7), (np.index_exp[0:2], CLEAR)],
+                id="clear part, write it back, clear it",
+            ),
+            pytest.param(
+                [(np.index_exp[0:2], CLEAR), (np.index_exp[2:4], 7), (np.index_exp[0:2], CLEAR)],
+                id="clear part, write other part, clear first part",
+            ),
+            pytest.param(
+                [(np.index_exp[0:2], CLEAR), (np.index_exp[0, 0], 7), (np.index_exp[0:2], CLEAR)],
+                id="clear part, write one cell of it, clear part",
+            ),
+            pytest.param(
+                [(np.index_exp[0:2], CLEAR), (np.index_exp[0, 0], 7), (np.index_exp[0, 0], 8)],
+                id="clear part, write one cell of it twice",
+            ),
+            pytest.param(
+                [(np.index_exp[0:1], CLEAR), (np.index_exp[0:2], 7), (np.index_exp[2:4], CLEAR)],
+                id="clear part, write over it and further, clear the rest",
+            ),
+            pytest.param(
+                [(np.index_exp[0:3], CLEAR), (np.index_exp[:, 0:2], 7), (np.index_exp[1:4], CLEAR)],
+                id="clear rows, write columns, clear rows",
+            ),
+            pytest.param(
+                [(np.index_exp[0:3], CLEAR), (np.index_exp[1:4], FILL), (np.index_exp[3, 4], 7)],
+                id="empty the Array by clear and fill values, write one cell",
+            ),
+            pytest.param([(np.index_exp[:], CLEAR), (np.index_exp[0:2], 7)], id="clear all, write part"),
+            pytest.param(
+                [(np.index_exp[:], CLEAR), (np.index_exp[0:2], 7), (np.index_exp[1:3], CLEAR)],
+                id="clear all, write part, clear overlap",
+            ),
+            pytest.param([(np.index_exp[:], CLEAR), (np.index_exp[0:2], FILL)], id="clear all, write fill values"),
+            pytest.param([(np.index_exp[:], CLEAR), (np.index_exp[0:2], CLEAR)], id="clear all, clear part"),
+            pytest.param(
+                [(np.index_exp[0:2], CLEAR), (np.index_exp[2:4], FILL)], id="clear half, write fill values into rest"
+            ),
+            pytest.param(
+                [(np.index_exp[0:2], FILL), (np.index_exp[2:4], FILL)], id="write fill values into both halves"
+            ),
+            pytest.param([(np.index_exp[:], FILL)], id="write fill values into all"),
+            pytest.param(
+                [(np.index_exp[:], FILL), (np.index_exp[:], 7)], id="write fill values into all, write numbers"
+            ),
+        ],
+    )
+    def test_array_adapter_counts_empty_cells_exactly(self, filled_array: Array, operations: list):
+        """Tests that any sequence of clears and updates keeps data and the empty cells counter exact.
+
+        :param filled_array: Array with every cell written
+        :param operations: pairs of bounds and action to apply one after another
+        """
+        expected = apply_operations(filled_array, operations)
+        empty_cells = count_fill_values(expected, filled_array.fill_value)
+
+        assert np.array_equal(filled_array[:].read(), expected, equal_nan=True)
+        with h5py.File(array_file(filled_array)) as f:
+            assert f["empty_cells"][()] == empty_cells
+            if empty_cells == expected.size:
+                assert f.get("data") is None
+            else:
+                assert np.array_equal(f["data"][:], expected, equal_nan=True)
+
+    @pytest.mark.parametrize(
+        "stored_empty_cells",
+        [
+            pytest.param(10, id="half of the Array"),
+            pytest.param(19, id="one cell less than the Array"),
+            pytest.param(20, id="the whole Array"),
+            pytest.param(30, id="more than the Array"),
+        ],
+    )
+    def test_array_adapter_update_keeps_data_with_overstated_empty_cells(
+        self, filled_array: Array, stored_empty_cells: int
+    ):
+        """Tests that writing fill values into a part keeps the other cells when the file overstates its empty cells.
+
+        :param filled_array: Array with every cell written
+        :param stored_empty_cells: number of empty cells stored in the file, while no cell is really empty
+        """
+        with h5py.File(array_file(filled_array), "r+") as f:
+            f["empty_cells"][()] = stored_empty_cells
+
+        expected = apply_operations(filled_array, [(np.index_exp[0:2], FILL)])
+
+        assert np.array_equal(filled_array[:].read(), expected, equal_nan=True)
+        with h5py.File(array_file(filled_array)) as f:
+            assert np.array_equal(f["data"][:], expected, equal_nan=True)
+            assert f["empty_cells"][()] < expected.size
+
+    @pytest.mark.parametrize("memory_limit", [1, 1024, 104857600, 1024**4])
+    def test_array_adapter_gives_memory_limit_to_storage_adapter(
+        self, array_collection: Collection, ctx: CTX, mocker: MockerFixture, memory_limit: int
+    ):
+        """Tests that array adapter passes the Deker memory limit to its hdf5 storage adapter.
+
+        :param array_collection: Collection object
+        :param ctx: client context
+        :param mocker: pytest mocker
+        :param memory_limit: Deker memory limit, bytes
+        """
+        mocker.patch.object(ctx.config, "memory_limit", memory_limit)
+
+        adapter = LocalArrayAdapter(
+            collection_path=array_collection.path,
+            ctx=ctx,
+            storage_adapter=HDF5StorageAdapter,
+            executor=ThreadPoolExecutor(max_workers=1),
+        )
+
+        assert adapter.storage_adapter.memory_limit == memory_limit
+
+    def test_array_adapter_gives_no_memory_limit_to_other_storage_adapter(
+        self, array_collection: Collection, ctx: CTX, mocker: MockerFixture
+    ):
+        """Tests that array adapter sets the Deker memory limit to hdf5 storage adapter only.
+
+        :param array_collection: Collection object
+        :param ctx: client context
+        :param mocker: pytest mocker
+        """
+        other_storage_adapter = mocker.Mock(file_ext=".other")
+
+        adapter = LocalArrayAdapter(
+            collection_path=array_collection.path,
+            ctx=ctx,
+            storage_adapter=mocker.Mock(return_value=other_storage_adapter, file_ext=".other"),
+            executor=ThreadPoolExecutor(max_workers=1),
+        )
+
+        assert adapter.storage_adapter is other_storage_adapter
+        assert "memory_limit" not in vars(other_storage_adapter)
+
     def test_array_adapter_get_paths(
         self,
         array_with_attributes: Array,
@@ -328,7 +633,7 @@ class TestArrayAdapter:
         :param array_with_attributes: Array which contains some primary attributes
         """
         main_tree, rest = array_with_attributes.id.split("-", 1)
-        main_tree = os.path.sep.join((s for s in main_tree))
+        main_tree = os.path.sep.join(s for s in main_tree)
         main_path = (
             array_with_attributes._adapter.collection_path / array_with_attributes._adapter.data_dir / main_tree / rest
         )
