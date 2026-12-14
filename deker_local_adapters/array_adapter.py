@@ -33,6 +33,7 @@ from deker.types import ArrayMeta, Numeric, Slice
 from numpy import ndarray
 
 from deker_local_adapters.mixin import LocalAdapterMixin
+from deker_local_adapters.storage_adapters.hdf5.hdf5_storage_adapter import HDF5StorageAdapter
 
 if TYPE_CHECKING:
     from concurrent.futures import ThreadPoolExecutor
@@ -60,6 +61,8 @@ class LocalArrayAdapter(SelfLoggerMixin, LocalAdapterMixin, BaseArrayAdapter):
         self.collection_path = collection_path
         self.dirs = (self.data_dir, self.symlinks_dir)
         super().__init__(collection_path, ctx, executor, storage_adapter)
+        if isinstance(self.storage_adapter, HDF5StorageAdapter):
+            self.storage_adapter.memory_limit = ctx.config.memory_limit
 
     def _get_symlink_filename(
         self,
