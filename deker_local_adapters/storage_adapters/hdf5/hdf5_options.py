@@ -15,7 +15,7 @@
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 from dataclasses import asdict, dataclass
-from typing import List, Optional, Tuple, Union
+from typing import Any, Dict, List, Optional, Tuple, Union
 
 from deker.ABC.base_collection import BaseCollectionOptions
 from deker.errors import DekerValidationError
@@ -167,7 +167,7 @@ class HDF5Options(BaseCollectionOptions):
 
         :param storage_options: HDF5 compression options and/or chunks.
         """
-        coll_params = {}
+        coll_params: Dict[str, Any] = {}
         compression = {}
         if storage_options:
             for option in storage_options:
@@ -211,17 +211,16 @@ class HDF5Options(BaseCollectionOptions):
                     )
                 else:
                     if not dic.get("chunks"):
-                        chunks = "none"
+                        chunks_mode = "none"
                     else:
-                        chunks = dic["chunks"]["mode"]
+                        chunks_mode = dic["chunks"]["mode"]
 
-                    if chunks == HDF5ChunksOptions.manual.value:
-                        chunks = dic["chunks"]["size"]
-                    elif chunks == HDF5ChunksOptions.true.value:
-                        chunks = True  # type: ignore[assignment]
+                    if chunks_mode == HDF5ChunksOptions.manual.value:
+                        coll_params["chunks"] = dic["chunks"]["size"]
+                    elif chunks_mode == HDF5ChunksOptions.true.value:
+                        coll_params["chunks"] = True
                     else:
-                        chunks = None  # type: ignore[assignment]
-                    coll_params.update({"chunks": chunks})
+                        coll_params["chunks"] = None
         if compression:
             coll_params.update({"compression_opts": HDF5CompressionOpts(**compression)})  # type: ignore[arg-type]
 

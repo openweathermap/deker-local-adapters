@@ -14,7 +14,6 @@
 # You should have received a copy of the GNU General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-# nopycln: file
 from .array_adapter import LocalArrayAdapter
 from .collection_adapter import LocalCollectionAdapter
 from .factory import AdaptersFactory, storage_adapter_factory

@@ -19,7 +19,6 @@ from deker.uri import Uri
 
 from tests.parameters.uri import embedded_uri
 
-
 logging.basicConfig(level="ERROR")
 
 pytest_plugins = [

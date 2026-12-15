@@ -1,15 +1,12 @@
 # https://pre-commit.com/
 
-default_stages: [ commit, push ]
+default_stages: [ pre-commit, pre-push ]
 default_language_version:
-#  python: python3.7
-  python: python3.8
-#  python: python3.9
-#  python: python3.10
+  python: python3.10
 
 repos:
   - repo: https://github.com/pre-commit/pre-commit-hooks
-    rev: v4.6.0  # Possible releases: https://github.com/pre-commit/pre-commit-hooks/releases
+    rev: v6.0.0  # Possible releases: https://github.com/pre-commit/pre-commit-hooks/releases
     hooks:
       - id: no-commit-to-branch
         always_run: true
@@ -33,10 +30,6 @@ repos:
       - id: check-xml
         always_run: true
 
-      - id: fix-encoding-pragma
-        always_run: true
-        args: [ --remove ]
-
       - id: end-of-file-fixer
         always_run: true
 
@@ -57,17 +50,24 @@ repos:
         always_run: true
         args: [ --allow-missing-credentials ]
 
+  - repo: https://github.com/asottile/pyupgrade
+    rev: v3.21.0  # Possible releases: https://github.com/asottile/pyupgrade/releases
+    hooks:
+      - id: pyupgrade
+        stages:
+          - pre-commit
+
   - repo: https://github.com/bwhmather/ssort
-    rev: 0.13.0  # Possible releases: https://github.com/bwhmather/ssort/releases
+    rev: 0.19.0  # Possible releases: https://github.com/bwhmather/ssort/releases
     hooks:
       - id: ssort
         entry: ssort
         always_run: false
         stages:
-          - commit
+          - pre-commit
 
   - repo: https://github.com/pycqa/isort
-    rev: 5.13.2  # Possible releases: https://github.com/pycqa/isort/releases
+    rev: 9.0.2  # Possible releases: https://github.com/pycqa/isort/releases
     hooks:
       - id: isort
         always_run: false
@@ -75,40 +75,38 @@ repos:
         entry: isort
         args: [ --profile=black ]
         stages:
-          - commit
-
-  - repo: https://github.com/hadialqattan/pycln
-    rev: v2.4.0 # Possible releases: https://github.com/hadialqattan/pycln/releases
-    hooks:
-      - id: pycln
-        args: [ --config=pyproject.toml ]
+          - pre-commit
 
   - repo: https://github.com/psf/black
-    rev: 24.4.2  # Possible releases: https://github.com/psf/black/releases
+    rev: 26.10.1  # Possible releases: https://github.com/psf/black/releases
     hooks:
       - id: black
         always_run: false
         stages:
-          - commit
+          - pre-commit
 
   - repo: https://github.com/PyCQA/flake8
-    rev: 5.0.4  # Possible releases: https://github.com/PyCQA/flake8/releases
+    rev: 7.4.1  # Possible releases: https://github.com/PyCQA/flake8/releases
     hooks:
       - id: flake8
         name: flake8
         files: ^deker_local_adapters/
         always_run: false
+        args: [ deker_local_adapters ]
+        pass_filenames: false
+        verbose: true
         additional_dependencies:
+          - Flake8-pyproject
           - flake8-bugbear
           - flake8-pytest-style
           - flake8-docstrings
           - flake8-import-order
           - darglint
         stages:
-          - commit
+          - pre-commit
 
   - repo: https://github.com/pre-commit/mirrors-mypy
-    rev: v1.10.0  # Possible releases: https://github.com/python/mypy/tags
+    rev: v1.19.1  # Possible releases: https://github.com/python/mypy/tags
     hooks:
       - id: mypy
         name: mypy
@@ -117,20 +115,19 @@ repos:
         args: [
           --install-types,
           --non-interactive,
-          --no-strict-optional,
-          --ignore-missing-imports,
-          --scripts-are-modules,
-          --allow-redefinition,
-          --disallow-untyped-defs,
-          --no-implicit-optional,
-          --no-warn-no-return,
-          --show-error-context,
-          --show-column-numbers,
-          --show-error-codes,
-          --no-color-output
+          --config-file=pyproject.toml
         ]
         stages:
-          - commit
+          - pre-commit
+
+  - repo: https://github.com/crate-ci/typos
+    rev: v1.53.0
+    hooks:
+      - id: typos
+        name: typos
+        files: ^deker_local_adapters/
+        stages:
+          - pre-commit
 
   - repo: local
     hooks:
@@ -140,9 +137,9 @@ repos:
         files: ^tests/
         language: system
         pass_filenames: false
-        always_run: false
+        always_run: true
         stages:
-          - push
+          - pre-push
 
       - id: doc8
         name: doc8
@@ -150,4 +147,4 @@ repos:
         language: python
         always_run: true
         stages:
-          - commit
+          - pre-commit

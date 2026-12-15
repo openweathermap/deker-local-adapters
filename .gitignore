@@ -149,3 +149,6 @@ tests/code_coverage/
 */tmp.py
 deker_local_adapters/tmp.py
 .python-version
+
+# asdf
+.tool-versions
