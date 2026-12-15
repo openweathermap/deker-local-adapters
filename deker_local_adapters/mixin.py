@@ -36,7 +36,7 @@ if TYPE_CHECKING:
     from deker.collection import Collection
 
 
-class LocalAdapterMixin(object):
+class LocalAdapterMixin:
     """Mixin for local adapters.
 
     This particular mixin depends on IArray interface.

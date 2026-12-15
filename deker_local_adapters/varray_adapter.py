@@ -114,7 +114,7 @@ class LocalVArrayAdapter(SelfLoggerMixin, LocalAdapterMixin, BaseVArrayAdapter):
         """
         filename = self._get_main_path_to_file(array)
         try:
-            with open(filename, "r") as f:
+            with open(filename) as f:
                 meta = json.loads(f.read())
             meta["custom_attributes"] = attributes
             json_meta = json.dumps(meta, default=str)
