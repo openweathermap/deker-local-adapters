@@ -93,6 +93,7 @@ repos:
         files: ^deker_local_adapters/
         always_run: false
         args: [ deker_local_adapters ]
+        pass_filenames: false
         verbose: true
         additional_dependencies:
           - Flake8-pyproject
@@ -114,17 +115,7 @@ repos:
         args: [
           --install-types,
           --non-interactive,
-          --no-strict-optional,
-          --ignore-missing-imports,
-          --scripts-are-modules,
-          --allow-redefinition,
-          --disallow-untyped-defs,
-          --no-implicit-optional,
-          --no-warn-no-return,
-          --show-error-context,
-          --show-column-numbers,
-          --show-error-codes,
-          --no-color-output
+          --config-file=pyproject.toml
         ]
         stages:
           - pre-commit

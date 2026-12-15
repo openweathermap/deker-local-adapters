@@ -77,7 +77,6 @@ mypy = ">=2.4.0"
 mypy-extensions = ">=1.1.0"
 pep8-naming = ">=0.15.1"
 pre-commit = ">=4.6.2"
-pycln = ">=2.6.0"
 ssort = ">=0.17.0"
 bandit = ">=1.9.4"
 coverage = ">=7.16.2"
@@ -223,12 +222,6 @@ ignore = [
     "W503",
     "W504",
 ]
-
-[tool.pycln]  # imports linter
-# https://hadialqattan.github.io/pycln/#/README
-all = true
-diff = true
-exclude = "venv/*,.venv/*,.git/*,__pycache__/*,examples/*"
 
 [tool.doc8]  # RST linter
 # https://github.com/PyCQA/doc8
