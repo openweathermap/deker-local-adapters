@@ -16,10 +16,11 @@
 
 import os
 
+from collections.abc import Generator
 from concurrent.futures import ThreadPoolExecutor
 from logging import Logger
 from pathlib import Path
-from typing import TYPE_CHECKING, Generator, Optional, Tuple, Union
+from typing import TYPE_CHECKING
 
 from deker.arrays import Array, VArray
 from deker.errors import DekerArrayError, DekerValidationError
@@ -47,7 +48,7 @@ class LocalAdapterMixin:
     data_dir: str
     symlinks_dir: str
     collection_path: Path
-    dirs: Tuple
+    dirs: tuple
     logger: Logger
     executor: ThreadPoolExecutor
 
@@ -75,7 +76,7 @@ class LocalAdapterMixin:
             pass
 
     @check_ctx_state
-    def delete(self, array: Union[Array, VArray]) -> None:
+    def delete(self, array: Array | VArray) -> None:
         """Delete the existing array.
 
         :param array: array instance
@@ -89,7 +90,7 @@ class LocalAdapterMixin:
             self.logger.exception(e)
             raise e
 
-    def is_deleted(self, array: Union[Array, VArray]) -> bool:
+    def is_deleted(self, array: Array | VArray) -> bool:
         """Check if the array was deleted.
 
         :param array: Array to check
@@ -99,12 +100,12 @@ class LocalAdapterMixin:
         return not os.path.exists(path)
 
     @check_ctx_state
-    def _get_main_path_to_file(self, array: Union[Array, VArray]) -> Path:
+    def _get_main_path_to_file(self, array: Array | VArray) -> Path:
         paths = get_paths(array, self.collection_path)
         file = array.id + self.file_ext
         return paths.main / file
 
-    def get_filenames_for_create_methods(self, array: Union[Array, VArray]) -> Tuple[Path, Path]:
+    def get_filenames_for_create_methods(self, array: Array | VArray) -> tuple[Path, Path]:
         """Return paths to the main file and symlink.
 
         !!! DO NOT USE THIS METHOD ANYWHERE EXCEPT adapter.create !!!!
@@ -143,7 +144,7 @@ class LocalAdapterMixin:
         collection: "Collection",
         array_adapter: "BaseArrayAdapter",
         varray_adapter: "BaseVArrayAdapter",
-    ) -> Union[Array, VArray]:
+    ) -> Array | VArray:
         """Read meta and make an array/varray object from it.
 
         :param path: Path to meta
@@ -166,7 +167,7 @@ class LocalAdapterMixin:
         collection: "Collection",
         array_adapter: "BaseArrayAdapter",
         varray_adapter: "BaseVArrayAdapter",
-    ) -> Optional[Union[Array, VArray]]:
+    ) -> Array | VArray | None:
         """Find (V)Array by given primary attributes.
 
         :param primary_attributes: Key attributes
@@ -202,7 +203,7 @@ class LocalAdapterMixin:
         collection: "Collection",
         array_adapter: "BaseArrayAdapter",
         varray_adapter: "BaseVArrayAdapter",
-    ) -> Optional[Union[Array, VArray]]:
+    ) -> Array | VArray | None:
         """Find (V)Array by id.
 
         :param id_: Array id

@@ -15,7 +15,7 @@
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 from dataclasses import asdict, dataclass
-from typing import Any, Dict, List, Optional, Tuple, Union
+from typing import Any
 
 from deker.ABC.base_collection import BaseCollectionOptions
 from deker.errors import DekerValidationError
@@ -42,8 +42,8 @@ class HDF5CompressionOpts(Serializer):
                              Read correspondent filter documentation for more information.
     """
 
-    compression: Optional[Union[str, int]]
-    compression_opts: Optional[Union[list, tuple, int]]
+    compression: str | int | None
+    compression_opts: list | tuple | int | None
 
     def __post_init__(self) -> None:
         """Convert compression options to tuple."""
@@ -125,8 +125,8 @@ class HDF5Options(BaseCollectionOptions):
     ref.: https://docs.h5py.org/en/stable/high/dataset.html#filter-pipeline
     """
 
-    chunks: Optional[Union[bool, Tuple[int, ...], List[int]]] = None
-    compression_opts: Optional[HDF5CompressionOpts] = None
+    chunks: bool | tuple[int, ...] | list[int] | None = None
+    compression_opts: HDF5CompressionOpts | None = None
 
     def __post_init__(self) -> None:
         """Validate collection options."""
@@ -162,12 +162,12 @@ class HDF5Options(BaseCollectionOptions):
                 )
 
     @classmethod
-    def _process_options(cls, storage_options: Optional[dict]) -> dict:  # noqa: C901
+    def _process_options(cls, storage_options: dict | None) -> dict:  # noqa: C901
         """Validate and convert options for HDF5.
 
         :param storage_options: HDF5 compression options and/or chunks.
         """
-        coll_params: Dict[str, Any] = {}
+        coll_params: dict[str, Any] = {}
         compression = {}
         if storage_options:
             for option in storage_options:
@@ -230,7 +230,7 @@ class HDF5Options(BaseCollectionOptions):
     def as_dict(self) -> dict:
         """Serialize object as dict."""
         compression_dict = asdict(self.compression_opts)  # type: ignore[arg-type]
-        options: Optional[Tuple[Optional[str], ...]] = None
+        options: tuple[str | None, ...] | None = None
 
         if self.compression_opts.compression is None:  # type: ignore[union-attr]
             compression_dict["compression"] = "none"
