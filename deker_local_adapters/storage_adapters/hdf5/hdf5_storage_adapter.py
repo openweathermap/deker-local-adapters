@@ -265,7 +265,17 @@ class HDF5StorageAdapter(SelfLoggerMixin, BaseStorageAdapter):
                     empty_cells = empty_cells_ds[()]
                     total_cells = calculate_total_cells_in_array(array_shape)
                     subset_cells = calculate_total_cells_in_array(subset_shape)
-                    updated_empty_cells = empty_cells + subset_cells
+
+                    # Only the cells that still hold data become empty. Counting the whole
+                    # subset would raise the counter again on every repeated clear of the same
+                    # bounds, and once it reached total_cells the whole dataset was dropped.
+                    subset_data: ndarray = ds[bounds]
+                    if np.isnan(fill_value):
+                        already_empty = int(np.count_nonzero(np.isnan(subset_data)))
+                    else:
+                        already_empty = int(np.count_nonzero(subset_data == fill_value))
+
+                    updated_empty_cells = empty_cells + (subset_cells - already_empty)
 
                     if ds.shape == subset_shape or updated_empty_cells >= total_cells:
                         del f["data"]

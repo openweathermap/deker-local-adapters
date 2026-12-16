@@ -383,6 +383,51 @@ class TestArrayAdapter:
         finally:
             coll.delete()
 
+    def test_clearing_the_same_subset_twice_keeps_the_rest_of_the_array(self, client: Client):
+        """Tests that a repeated clear of the same subset does not empty the whole array.
+
+        `clear_data` used to add the whole subset to the `empty_cells` counter on every call. A
+        second clear of the same bounds pushed the counter to the array's size, so the `data`
+        dataset was dropped and the cells outside the subset lost their data as well.
+        """
+        schema = ArraySchema(
+            dtype=float,
+            dimensions=[DimensionSchema(name="y", size=4), DimensionSchema(name="x", size=4)],
+        )
+        coll = client.create_collection("test_double_clear", schema=schema)
+        try:
+            array = coll.create()
+            array[:].update(np.arange(16, dtype=float).reshape(4, 4))
+
+            array[0:2].clear()
+            after_first = array[:].read()
+            array[0:2].clear()
+            after_second = array[:].read()
+
+            assert np.array_equal(after_second, after_first, equal_nan=True)
+            assert np.array_equal(after_second[2:], np.arange(8, 16, dtype=float).reshape(2, 4))
+            assert np.isnan(after_second[0:2]).all()
+        finally:
+            coll.delete()
+
+    def test_clearing_subsets_one_by_one_still_empties_the_array(self, client: Client):
+        """Tests that clearing every subset in turn still empties the array."""
+        schema = ArraySchema(
+            dtype=float,
+            dimensions=[DimensionSchema(name="y", size=4), DimensionSchema(name="x", size=4)],
+        )
+        coll = client.create_collection("test_clear_in_parts", schema=schema)
+        try:
+            array = coll.create()
+            array[:].update(np.arange(16, dtype=float).reshape(4, 4))
+
+            array[0:2].clear()
+            array[2:4].clear()
+
+            assert np.isnan(array[:].read()).all()
+        finally:
+            coll.delete()
+
     def test_array_raises_varray_error(self, varray_collection: Collection):
         _id = str(uuid4())
         with pytest.raises(DekerArrayError) as e:
