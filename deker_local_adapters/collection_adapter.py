@@ -19,8 +19,9 @@ import logging
 import os
 import shutil
 
+from collections.abc import Generator
 from pathlib import Path
-from typing import TYPE_CHECKING, Generator, Optional
+from typing import TYPE_CHECKING
 
 from deker.ABC.base_adapters import BaseCollectionAdapter
 from deker.ctx import CTX
@@ -42,7 +43,7 @@ class LocalCollectionAdapter(BaseCollectionAdapter):
         self.file_ext = ".json"
         self.collections_resource.mkdir(parents=True, exist_ok=True)
 
-    def __create_path(self, name: str) -> Optional[Path]:
+    def __create_path(self, name: str) -> Path | None:
         """Create Collection path in the file system.
 
         :param name: Collection name
@@ -54,7 +55,7 @@ class LocalCollectionAdapter(BaseCollectionAdapter):
         except FileExistsError:
             raise DekerCollectionAlreadyExistsError(f"Collection {name} already exists")
 
-    def __create(self, coll_name: str, data: dict, coll_path: Optional[Path]) -> None:
+    def __create(self, coll_name: str, data: dict, coll_path: Path | None) -> None:
         if coll_path and coll_path.exists():
             path = coll_path / (coll_name + self.file_ext)
             with open(path, mode="w") as f:

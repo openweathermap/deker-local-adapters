@@ -17,8 +17,9 @@
 import logging
 import os
 
+from collections.abc import Generator
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Generator, Optional, Tuple, Type, Union
+from typing import TYPE_CHECKING, Any, Optional
 
 from deker.ABC.base_adapters import BaseArrayAdapter
 from deker.arrays import Array
@@ -49,7 +50,7 @@ class LocalArrayAdapter(SelfLoggerMixin, LocalAdapterMixin, BaseArrayAdapter):
         self,
         collection_path: Path,
         ctx: "CTX",
-        storage_adapter: Type["BaseStorageAdapter"],
+        storage_adapter: type["BaseStorageAdapter"],
         executor: "ThreadPoolExecutor",
         collection_options: Optional["BaseCollectionOptions"] = None,
     ) -> None:
@@ -64,9 +65,9 @@ class LocalArrayAdapter(SelfLoggerMixin, LocalAdapterMixin, BaseArrayAdapter):
     def _get_symlink_filename(
         self,
         vid: str,
-        vpos: Tuple[int, ...],
-        array_primary_attributes_schema: Tuple[AttributeSchema, ...],
-    ) -> Optional[Path]:
+        vpos: tuple[int, ...],
+        array_primary_attributes_schema: tuple[AttributeSchema, ...],
+    ) -> Path | None:
         sympath_to_dir = get_symlink_path(
             self.collection_path / self.symlinks_dir,
             array_primary_attributes_schema,
@@ -112,7 +113,7 @@ class LocalArrayAdapter(SelfLoggerMixin, LocalAdapterMixin, BaseArrayAdapter):
 
     @check_ctx_state
     @ReadArrayLock()
-    def read_data(self, array: Array, bounds: Slice) -> Union[Numeric, ndarray]:
+    def read_data(self, array: Array, bounds: Slice) -> Numeric | ndarray:
         """Read data from the existing array.
 
         :param array: Array instance
@@ -124,7 +125,7 @@ class LocalArrayAdapter(SelfLoggerMixin, LocalAdapterMixin, BaseArrayAdapter):
 
     @check_ctx_state
     @ReadArrayLock()
-    def read_meta(self, array: Union[Array, Path]) -> ArrayMeta:
+    def read_meta(self, array: Array | Path) -> ArrayMeta:
         """Read array metadata.
 
         :param array: Array instance

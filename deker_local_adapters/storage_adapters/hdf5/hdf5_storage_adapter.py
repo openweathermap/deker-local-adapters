@@ -19,7 +19,6 @@ import os
 import sys
 
 from pathlib import Path
-from typing import Optional, Tuple, Type, Union
 
 import h5py
 import hdf5plugin
@@ -49,7 +48,7 @@ class HDF5StorageAdapter(SelfLoggerMixin, BaseStorageAdapter):
     file_ext: str = ".hdf5"
     storage_options = HDF5Options
 
-    def create(self, path: Path, array_shape: Tuple[int, ...], metadata: Union[str, bytes, dict]) -> None:
+    def create(self, path: Path, array_shape: tuple[int, ...], metadata: str | bytes | dict) -> None:
         """Create new hdf5 file with metadata.
 
         :param path: path to hdf5 file
@@ -86,10 +85,10 @@ class HDF5StorageAdapter(SelfLoggerMixin, BaseStorageAdapter):
     def read_data(
         self,
         path: Path,
-        array_shape: Tuple[int, ...],
+        array_shape: tuple[int, ...],
         bounds: Slice,
         fill_value: Numeric,
-        dtype: Type[Numeric],
+        dtype: type[Numeric],
     ) -> ndarray:
         """Read array data from hdf5 file.
 
@@ -133,10 +132,10 @@ class HDF5StorageAdapter(SelfLoggerMixin, BaseStorageAdapter):
         path: Path,
         bounds: Slice,
         data: ndarray,
-        dtype: Type[Numeric],
+        dtype: type[Numeric],
         shape: tuple,
         fill_value: Numeric,
-        collection_options: Optional[HDF5Options],
+        collection_options: HDF5Options | None,
     ) -> None:
         """Update array data in hdf5 file.
 
@@ -174,7 +173,7 @@ class HDF5StorageAdapter(SelfLoggerMixin, BaseStorageAdapter):
 
                 updated_empty_cells += fill_value_in_data
 
-                ds: Optional[Dataset] = f.get("data")
+                ds: Dataset | None = f.get("data")
 
                 if updated_empty_cells >= total_cells:
                     if ds:
@@ -247,7 +246,7 @@ class HDF5StorageAdapter(SelfLoggerMixin, BaseStorageAdapter):
             self.logger.exception(e)
             raise e
 
-    def clear_data(self, path: Path, array_shape: Tuple[int, ...], bounds: Slice, fill_value: Numeric) -> None:
+    def clear_data(self, path: Path, array_shape: tuple[int, ...], bounds: Slice, fill_value: Numeric) -> None:
         """Clear array data in hdf5 file.
 
         :param path: path to hdf5 file

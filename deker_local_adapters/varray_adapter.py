@@ -20,7 +20,7 @@ import os
 
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from typing import Any, Type, Union
+from typing import Any
 
 from deker.ABC import BaseStorageAdapter
 from deker.ABC.base_adapters import BaseVArrayAdapter
@@ -43,7 +43,7 @@ class LocalVArrayAdapter(SelfLoggerMixin, LocalAdapterMixin, BaseVArrayAdapter):
         self,
         collection_path: Path,
         ctx: "CTX",
-        storage_adapter: Type["BaseStorageAdapter"],
+        storage_adapter: type["BaseStorageAdapter"],
         executor: ThreadPoolExecutor,
     ) -> None:
         self.data_dir = ctx.config.varray_data_directory
@@ -54,7 +54,7 @@ class LocalVArrayAdapter(SelfLoggerMixin, LocalAdapterMixin, BaseVArrayAdapter):
         super().__init__(collection_path, ctx, executor, storage_adapter)
 
     @check_ctx_state
-    def read_data(self, array: "VArray", bounds: Slice) -> Union[Numeric, ndarray]:
+    def read_data(self, array: "VArray", bounds: Slice) -> Numeric | ndarray:
         """Not implemented."""
         raise NotImplementedError
 
@@ -87,7 +87,7 @@ class LocalVArrayAdapter(SelfLoggerMixin, LocalAdapterMixin, BaseVArrayAdapter):
         os.symlink(main_filename, sym_filename)
 
     @check_ctx_state
-    def read_meta(self, array: Union[VArray, Path]) -> ArrayMeta:
+    def read_meta(self, array: VArray | Path) -> ArrayMeta:
         """Read VArray metadata.
 
         :param array:  VArray instance

@@ -15,7 +15,7 @@
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 from pathlib import Path
-from typing import TYPE_CHECKING, Optional, Type
+from typing import TYPE_CHECKING, Optional
 
 from deker.ABC import BaseCollectionAdapter
 from deker.ABC.base_factory import BaseAdaptersFactory
@@ -46,7 +46,7 @@ class AdaptersFactory(BaseAdaptersFactory):
     def get_array_adapter(
         self,
         collection_path: Path,
-        storage_adapter: Type["BaseStorageAdapter"],
+        storage_adapter: type["BaseStorageAdapter"],
         collection_options: Optional["BaseCollectionOptions"] = None,
     ) -> "BaseArrayAdapter":
         """Create ArrayAdapter instance.
@@ -59,7 +59,7 @@ class AdaptersFactory(BaseAdaptersFactory):
 
     @check_ctx_state
     def get_varray_adapter(
-        self, collection_path: Path, storage_adapter: Type["BaseStorageAdapter"]
+        self, collection_path: Path, storage_adapter: type["BaseStorageAdapter"]
     ) -> "BaseVArrayAdapter":
         """Create VArrayAdapter instance.
 
@@ -74,7 +74,7 @@ class AdaptersFactory(BaseAdaptersFactory):
         return LocalCollectionAdapter(self.ctx)
 
 
-def storage_adapter_factory(storage_adapter: Optional[str] = None) -> Type["BaseStorageAdapter"]:
+def storage_adapter_factory(storage_adapter: str | None = None) -> type["BaseStorageAdapter"]:
     """Return class of storage adapter based on the string input.
 
     :param storage_adapter: string with storage adapter name.
