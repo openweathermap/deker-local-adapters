@@ -183,11 +183,10 @@ class HDF5StorageAdapter(SelfLoggerMixin, BaseStorageAdapter):
                     if ds:
                         ds[bounds] = data
                     else:
-                        to_storage: ndarray = ndarray(shape=shape, dtype=dtype)
-                        to_storage.fill(fill_value)
-                        to_storage[bounds] = data
-
-                        ds_kwargs = {"data": to_storage, "dtype": dtype, "shape": shape}
+                        # The data is created without values: HDF5 gives ``fillvalue`` for the cells that have not
+                        # been written, so no array of the whole Array size is built in memory. The fill value is
+                        # brought to the data type of the Array, as HDF5 does not make a complex one from a float.
+                        ds_kwargs = {"dtype": dtype, "shape": shape, "fillvalue": np.dtype(dtype).type(fill_value)}
 
                         if collection_options:
                             compression = collection_options.compression_opts.compression  # type: ignore[union-attr]
@@ -201,6 +200,12 @@ class HDF5StorageAdapter(SelfLoggerMixin, BaseStorageAdapter):
                             )
 
                         ds = f.create_dataset("data", **ds_kwargs)
+                        try:
+                            ds[bounds] = data
+                        except Exception:
+                            # a write that has failed leaves the Array as it was: without data
+                            del f["data"]
+                            raise
 
                     ds.flush()
                     fresh_empty_cells = updated_empty_cells
